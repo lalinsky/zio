@@ -39,7 +39,7 @@ const DeviceIoControl = @import("completion.zig").DeviceIoControl;
 const common = @import("backends/common.zig");
 const dns = @import("dns/root.zig");
 const file = @import("file.zig");
-const sockreg = @import("sockreg.zig");
+const readiness = @import("readiness.zig");
 const os = @import("../os/root.zig");
 const time = @import("../time.zig");
 
@@ -288,7 +288,7 @@ fn handlePipePoll(c: *Completion) void {
 fn handleNetClose(c: *Completion) void {
     const data = c.cast(NetClose);
     // Not closed on a loop, so the group the socket was used in is unknown.
-    if (builtin.os.tag != .windows) sockreg.purgeAll(data.handle);
+    if (builtin.os.tag != .windows) readiness.purgeAll(data.handle);
     os.net.close(data.handle);
     c.setResult(.net_close, {});
 }
