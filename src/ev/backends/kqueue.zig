@@ -228,6 +228,11 @@ const PollEntry = struct {
     completions: Queue(Completion),
 };
 
+pub const ProcessWaitData = struct {
+    /// Parked in `ending`, no longer in `poll_queue`.
+    ending: bool = false,
+};
+
 allocator: std.mem.Allocator,
 /// Shared cross-loop socket registration table (see sockreg.zig). All loops in
 /// a group point at the same table.
@@ -240,6 +245,12 @@ events: []std.c.Kevent,
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
 wall_armed: ?u64 = null,
+/// Process waits answered with ESRCH whose process had no status yet: it is
+/// still ending. SIGCHLD is the notification left for them.
+ending: Queue(Completion) = .{},
+/// Whether the SIGCHLD knote is registered. Added for the first wait in
+/// `ending` and kept until deinit.
+watches_sigchld: bool = false,
 
 fn makeKey(ident: usize, filter: i32) u64 {
     std.debug.assert(ident <= std.math.maxInt(u32));
@@ -744,6 +755,8 @@ pub fn cancel(self: *Self, state: *LoopState, target: *Completion) void {
                 }
             }
         }
+    } else if (target.op == .process_wait and target.cast(ProcessWait).internal.ending) {
+        self.unpark(target);
     } else {
         self.removeFromPollQueue(target);
     }
@@ -807,6 +820,13 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             continue;
         }
 
+        // SIGCHLD, watched for the waits in `ending`. Its count says nothing
+        // about which of them has a status.
+        if (event.filter == std.c.EVFILT.SIGNAL) {
+            self.reapEnding(state);
+            continue;
+        }
+
         if (event.udata == delete_marker) continue;
 
         // Sockets (single-owner path): the filter tells us the direction; ERR/EOF
@@ -823,7 +843,8 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             const entry = self.poll_queue.get(key) orelse break :reload;
 
             var iter: ?*Completion = entry.completions.head;
-            var completed_any = false;
+            // Whether a completion left the entry, which is then read again.
+            var left_any = false;
             while (iter) |completion| {
                 iter = completion.next;
 
@@ -835,19 +856,129 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
                     .completed => {
                         self.removeFromPollQueue(completion);
                         state.markCompletedFromBackend(completion);
-                        completed_any = true;
+                        left_any = true;
                         break;
                     },
-                    .requeue => {},
+                    // A process wait asks for this only when its process is
+                    // still ending: the event will not come again.
+                    .requeue => if (completion.op == .process_wait) {
+                        self.removeFromPollQueue(completion);
+                        self.park(state, completion);
+                        left_any = true;
+                        break;
+                    },
                 }
             }
-            if (!completed_any) break :reload;
+            if (!left_any) break :reload;
         }
     }
 
     // A fired wall timer is reported as a timeout so the loop re-runs
     // checkTimers and fires the due boot/real timers.
     return wall_fired;
+}
+
+/// Keeps a process wait until its ending process has a status. The wait has left
+/// `poll_queue`.
+fn park(self: *Self, state: *LoopState, completion: *Completion) void {
+    if (!self.watches_sigchld) {
+        self.watchSigchld() catch |err| {
+            completion.setError(err);
+            state.markCompletedFromBackend(completion);
+            return;
+        };
+    }
+    completion.cast(ProcessWait).internal.ending = true;
+    self.ending.push(completion);
+    // The status may have appeared before the knote did.
+    self.reapEnding(state);
+}
+
+fn unpark(self: *Self, completion: *Completion) void {
+    _ = self.ending.remove(completion);
+    completion.cast(ProcessWait).internal.ending = false;
+}
+
+/// Registers the SIGCHLD knote at once, so that it is there before the next
+/// status is asked for. It observes the signal and leaves its disposition alone.
+fn watchSigchld(self: *Self) error{ SystemResources, Unexpected }!void {
+    var changes: [1]std.c.Kevent = .{.{
+        .ident = @intCast(@backingInt(std.c.SIG.CHLD)),
+        .filter = std.c.EVFILT.SIGNAL,
+        .flags = std.c.EV.ADD | std.c.EV.CLEAR,
+        .fflags = 0,
+        .data = 0,
+        .udata = 0,
+    }};
+    while (true) {
+        const rc = std.c.kevent(self.kqueue_fd, &changes, 1, &.{}, 0, null);
+        switch (posix.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            .NOMEM => return error.SystemResources,
+            else => |err| return unexpectedError(err),
+        }
+    }
+    self.watches_sigchld = true;
+}
+
+/// Completes each wait in `ending` whose process has a status now, or will never
+/// leave one: under an ignored SIGCHLD, or SA_NOCLDWAIT, the kernel reaps the
+/// child itself and sends no signal.
+fn reapEnding(self: *Self, state: *LoopState) void {
+    var iter: ?*Completion = self.ending.head;
+    while (iter) |completion| {
+        iter = completion.next;
+
+        if (!takeStatus(completion, posix.system.W.NOHANG)) {
+            var action: std.c.Sigaction = undefined;
+            const rc = std.c.sigaction(.CHLD, null, &action);
+            if (posix.errno(rc) != .SUCCESS) {
+                completion.setError(error.Unexpected);
+            } else if (action.handler.handler == std.c.SIG.IGN or action.flags & std.c.SA.NOCLDWAIT != 0) {
+                completion.setError(error.ProcessNotFound);
+            } else continue;
+        }
+
+        self.unpark(completion);
+        state.markCompletedFromBackend(completion);
+        // A callback may have canceled other waits.
+        iter = self.ending.head;
+    }
+}
+
+/// Sets the result of a process wait from `waitpid`. False, which only `WNOHANG`
+/// answers: the process has no status yet.
+fn takeStatus(completion: *Completion, options: c_int) bool {
+    const data = completion.cast(ProcessWait);
+    var status: c_int = 0;
+    while (true) {
+        const rc = posix.system.waitpid(data.handle, &status, options);
+        switch (posix.errno(rc)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            .CHILD => {
+                completion.setError(error.ProcessNotFound);
+                return true;
+            },
+            else => {
+                completion.setError(error.Unexpected);
+                return true;
+            },
+        }
+        if (rc == 0) return false;
+        break;
+    }
+
+    // Decode wait status (WEXITSTATUS and WTERMSIG equivalent)
+    const ustatus: u32 = @bitCast(status);
+    const exit_code: u8 = @intCast((ustatus >> 8) & 0xff);
+    const signal_num: u8 = @intCast(ustatus & 0x7f);
+    completion.setResult(.process_wait, .{
+        .code = exit_code,
+        .signal = if (signal_num != 0) signal_num else null,
+    });
+    return true;
 }
 
 const CheckResult = enum { completed, requeue };
@@ -1179,49 +1310,21 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             return .completed;
         },
         .process_wait => {
-            const data = comp.cast(ProcessWait);
-
             // EV_ERROR is a failed registration: nothing watches the process.
             const refused: ?net.E = if ((event.flags & EV_ERROR) != 0 and event.data != 0)
                 @fromBackingInt(@intCast(@as(i32, @intCast(event.data))))
             else
                 null;
-            // After NOTE_EXIT, and after ESRCH (the process has ended or is
-            // ending), waitpid waits for the status. After another errno the
-            // process may live on, so only take a status that is already there.
-            const options: c_int = if (refused == null or refused == .SRCH) 0 else posix.system.W.NOHANG;
-
-            var status: c_int = 0;
-            while (true) {
-                const rc = posix.system.waitpid(data.handle, &status, options);
-                switch (posix.errno(rc)) {
-                    .SUCCESS => {},
-                    .INTR => continue,
-                    .CHILD => {
-                        comp.setError(error.ProcessNotFound);
-                        return .completed;
-                    },
-                    else => {
-                        comp.setError(error.Unexpected);
-                        return .completed;
-                    },
-                }
-                // No status yet, which only WNOHANG answers.
-                if (rc == 0) {
-                    comp.setError(if (refused == .NOMEM) error.SystemResources else error.Unexpected);
-                    return .completed;
-                }
-                break;
-            }
-
-            // Decode wait status (WEXITSTATUS and WTERMSIG equivalent)
-            const ustatus: u32 = @bitCast(status);
-            const exit_code: u8 = @intCast((ustatus >> 8) & 0xff);
-            const signal_num: u8 = @intCast(ustatus & 0x7f);
-            comp.setResult(.process_wait, .{
-                .code = exit_code,
-                .signal = if (signal_num != 0) signal_num else null,
-            });
+            // After NOTE_EXIT, waitpid waits for the status. A refused
+            // registration only takes a status that is already there.
+            const options: c_int = if (refused == null) 0 else posix.system.W.NOHANG;
+            if (takeStatus(comp, options)) return .completed;
+            // ESRCH: the process has ended or is ending. Its end can wait for
+            // this thread (a session leader's waits until its terminal's output
+            // is read), so poll() parks the wait.
+            if (refused == .SRCH) return .requeue;
+            // After another errno the process may live on.
+            comp.setError(if (refused == .NOMEM) error.SystemResources else error.Unexpected);
             return .completed;
         },
         else => {

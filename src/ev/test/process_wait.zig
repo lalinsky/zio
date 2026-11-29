@@ -260,19 +260,22 @@ fn refusal(pid: std.c.pid_t, errno: std.c.E) std.c.Kevent {
     };
 }
 
-test "ProcessWait: a registration answered with ESRCH waits for the status" {
-    if (Backend != kqueue) return error.SkipZigTest;
+test "ProcessWait: a registration answered with ESRCH does not wait for a status" {
+    // Darwin only: `waitid` is declared with its values.
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
 
     const io = std.testing.io;
     var child = try spawnWaitingChild(io);
     defer if (child.id != null) child.kill(io);
 
-    // The event is made here, so that this path is taken for certain. Whether the
-    // child has ended when the status is asked for is not.
+    // The events are made here: the child's stdin is open, so it has no status.
     var wait = ProcessWait.init(child.id.?);
     const event = refusal(child.id.?, .SRCH);
-    release(io, &child);
-    _ = Backend.checkCompletion(&wait.c, &event);
+    try std.testing.expectEqual(.requeue, Backend.checkCompletion(&wait.c, &event));
+    try std.testing.expect(!wait.c.has_result);
+
+    try releaseAndAwaitStatus(io, &child);
+    try std.testing.expectEqual(.completed, Backend.checkCompletion(&wait.c, &event));
     const result = try wait.getResult();
     child.id = null;
     try std.testing.expectEqual(5, result.code);
@@ -290,4 +293,282 @@ test "ProcessWait: a registration refused for memory is SystemResources" {
     const event = refusal(child.id.?, .NOMEM);
     _ = Backend.checkCompletion(&wait.c, &event);
     try std.testing.expectError(error.SystemResources, wait.getResult());
+}
+
+// Darwin's libc, and its request to take a controlling terminal.
+const TIOCSCTTY = 0x20007461;
+extern "c" fn openpty(master: *std.c.fd_t, slave: *std.c.fd_t, name: ?[*]u8, termios: ?*const anyopaque, winsize: ?*const anyopaque) c_int;
+
+/// A child that has begun to end and cannot finish: the leader of a session
+/// whose terminal holds output nobody has read. XNU makes such a leader wait in
+/// its exit until the output is read, after it can no longer be watched.
+const EndingChild = struct {
+    pid: std.c.pid_t,
+    master: std.c.fd_t,
+    slave: std.c.fd_t,
+    reaped: bool = false,
+
+    const output: [100]u8 = @splat('x');
+    const code = 7;
+
+    fn spawn() !EndingChild {
+        var master: std.c.fd_t = undefined;
+        var slave: std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, openpty(&master, &slave, null, null, null));
+        // Until deinit() owns the descriptors.
+        var owned = false;
+        errdefer if (!owned) {
+            _ = std.c.close(master);
+            _ = std.c.close(slave);
+        };
+        // The leader's end sends SIGHUP to its terminal's process group; a
+        // helper in that group says here that it got it.
+        var hung_up: [2]std.c.fd_t = undefined;
+        try std.testing.expectEqual(0, std.c.pipe(&hung_up));
+        defer _ = std.c.close(hung_up[0]);
+
+        const pid = std.c.fork();
+        if (pid == 0) lead(master, slave, hung_up);
+        _ = std.c.close(hung_up[1]);
+        try std.testing.expect(pid > 0);
+        var self: EndingChild = .{ .pid = pid, .master = master, .slave = slave };
+        owned = true;
+
+        // The byte comes from the leader's own exit, past the point where the
+        // kernel still accepts a watch. End of file: the setup failed.
+        var byte: [1]u8 = undefined;
+        while (true) {
+            const n = std.c.read(hung_up[0], &byte, 1);
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            if (n == 1) return self;
+            self.deinit();
+            return error.ChildSetupFailed;
+        }
+    }
+
+    /// The forked leader. Only async-signal-safe calls.
+    fn lead(master: std.c.fd_t, slave: std.c.fd_t, hung_up: [2]std.c.fd_t) noreturn {
+        _ = std.c.close(master);
+        _ = std.c.close(hung_up[0]);
+        if (std.c.setsid() < 0) std.c._exit(100);
+        if (std.c.ioctl(slave, TIOCSCTTY, @as(c_int, 0)) != 0) std.c._exit(101);
+        // Blocked before the fork: pending for the helper however early it comes.
+        var set = std.posix.sigemptyset();
+        std.posix.sigaddset(&set, .HUP);
+        if (std.c.sigprocmask(std.c.SIG.BLOCK, &set, null) != 0) std.c._exit(102);
+        const helper = std.c.fork();
+        if (helper < 0) std.c._exit(103);
+        if (helper == 0) {
+            var signal: c_int = 0;
+            if (std.c.sigwait(&set, &signal) != 0) std.c._exit(104);
+            _ = std.c.write(hung_up[1], "h", 1);
+            std.c._exit(0);
+        }
+        _ = std.c.close(hung_up[1]);
+        if (std.c.write(slave, &output, output.len) != output.len) std.c._exit(105);
+        std.c._exit(code);
+    }
+
+    /// Reads the output, which lets the child finish its end.
+    fn readOutput(self: *EndingChild) !void {
+        var buffer: [output.len]u8 = undefined;
+        var len: usize = 0;
+        while (len < output.len) {
+            const n = std.c.read(self.master, buffer[len..].ptr, output.len - len);
+            if (n < 0 and std.posix.errno(n) == .INTR) continue;
+            try std.testing.expect(n > 0);
+            len += @intCast(n);
+        }
+    }
+
+    /// Waits, without reaping it, until the status of the child can be taken.
+    fn awaitStatus(self: *EndingChild) !void {
+        var info: std.c.siginfo_t = undefined;
+        while (true) {
+            const rc = waitid(P_PID, @intCast(self.pid), &info, WEXITED | WNOWAIT);
+            if (std.posix.errno(rc) == .INTR) continue;
+            return std.testing.expectEqual(0, rc);
+        }
+    }
+
+    fn deinit(self: *EndingChild) void {
+        // Closing the master discards unread output, so the child can end.
+        _ = std.c.close(self.master);
+        _ = std.c.close(self.slave);
+        if (self.reaped) return;
+        var status: c_int = 0;
+        while (std.posix.errno(std.c.waitpid(self.pid, &status, 0)) == .INTR) {}
+    }
+};
+
+test "ProcessWait: a watch of a child that is still ending does not block the loop" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var child = try EndingChild.spawn();
+    defer child.deinit();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var wait = ProcessWait.init(child.pid);
+    loop.add(&wait.c);
+    // The child cannot end before this thread reads its output.
+    try loop.poll(.zero);
+    try std.testing.expect(!wait.c.has_result);
+    try std.testing.expect(wait.internal.ending);
+
+    try child.readOutput();
+    try loop.run();
+    const result = try wait.getResult();
+    child.reaped = true;
+    try std.testing.expectEqual(EndingChild.code, result.code);
+}
+
+test "ProcessWait: a canceled watch of an ending child leaves it to be watched again" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var child = try EndingChild.spawn();
+    defer child.deinit();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var wait = ProcessWait.init(child.pid);
+    loop.add(&wait.c);
+    try loop.poll(.zero);
+    try std.testing.expect(wait.internal.ending);
+    loop.cancel(&wait.c);
+    try loop.run();
+    try std.testing.expectError(error.Canceled, wait.getResult());
+
+    var again = ProcessWait.init(child.pid);
+    loop.add(&again.c);
+    try loop.poll(.zero);
+    try std.testing.expect(again.internal.ending);
+    try child.readOutput();
+    try loop.run();
+    const result = try again.getResult();
+    child.reaped = true;
+    try std.testing.expectEqual(EndingChild.code, result.code);
+}
+
+test "ProcessWait: two watches of one ending child get one status" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var child = try EndingChild.spawn();
+    defer child.deinit();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var first = ProcessWait.init(child.pid);
+    var second = ProcessWait.init(child.pid);
+    loop.add(&first.c);
+    loop.add(&second.c);
+    try loop.poll(.zero);
+    try std.testing.expect(first.internal.ending);
+    try std.testing.expect(second.internal.ending);
+
+    try child.readOutput();
+    try loop.run();
+    const result = try first.getResult();
+    child.reaped = true;
+    try std.testing.expectEqual(EndingChild.code, result.code);
+    try std.testing.expectError(error.ProcessNotFound, second.getResult());
+}
+
+test "ProcessWait: SIGCHLD completes only the ending child that has a status" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var held = try EndingChild.spawn();
+    defer held.deinit();
+    var read = try EndingChild.spawn();
+    defer read.deinit();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var held_wait = ProcessWait.init(held.pid);
+    var read_wait = ProcessWait.init(read.pid);
+    loop.add(&held_wait.c);
+    loop.add(&read_wait.c);
+    try loop.poll(.zero);
+    try std.testing.expect(held_wait.internal.ending);
+    try std.testing.expect(read_wait.internal.ending);
+
+    try read.readOutput();
+    while (!read_wait.c.has_result) try loop.poll(.max);
+    _ = try read_wait.getResult();
+    read.reaped = true;
+    try std.testing.expect(!held_wait.c.has_result);
+
+    try held.readOutput();
+    try loop.run();
+    _ = try held_wait.getResult();
+    held.reaped = true;
+}
+
+test "ProcessWait: ending children that ended together all complete" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var children: [3]EndingChild = undefined;
+    var spawned: usize = 0;
+    defer for (children[0..spawned]) |*child| child.deinit();
+    for (&children) |*child| {
+        child.* = try EndingChild.spawn();
+        spawned += 1;
+    }
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var waits: [3]ProcessWait = undefined;
+    for (&waits, &children) |*wait, *child| {
+        wait.* = ProcessWait.init(child.pid);
+        loop.add(&wait.c);
+    }
+    try loop.poll(.zero);
+    for (&waits) |*wait| try std.testing.expect(wait.internal.ending);
+
+    // Their SIGCHLDs may reach the loop as one event.
+    for (&children) |*child| try child.readOutput();
+    for (&children) |*child| try child.awaitStatus();
+    try loop.run();
+    for (&waits, &children) |*wait, *child| {
+        const result = try wait.getResult();
+        child.reaped = true;
+        try std.testing.expectEqual(EndingChild.code, result.code);
+    }
+}
+
+test "ProcessWait: an ending child under an ignored SIGCHLD is ProcessNotFound" {
+    if (Backend != kqueue or !builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    // The disposition is the process's: put it back.
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.CHLD, &ignore, &previous);
+    defer std.posix.sigaction(.CHLD, &previous, null);
+
+    var child = try EndingChild.spawn();
+    defer child.deinit();
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    // No status will ever come, so the wait ends while the child is held.
+    var wait = ProcessWait.init(child.pid);
+    loop.add(&wait.c);
+    try loop.run();
+    try std.testing.expectError(error.ProcessNotFound, wait.getResult());
 }

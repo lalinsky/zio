@@ -47,9 +47,19 @@ All notable changes to this project will be documented in this file.
   process", for example for lack of memory: it fails with an error, leaving a
   child that has not ended to be waited for again, or gives the status of a child
   that has already ended. For a process that is no child it fails with
-  `ProcessNotFound`. "No such process" still blocks the loop until the status is
-  there, also while the child is still ending. A `waitpid` interrupted by a signal
-  is retried instead of failing the wait.
+  `ProcessNotFound`. A `waitpid` interrupted by a signal is retried instead of
+  failing the wait.
+
+- `ev.ProcessWait` on the kqueue backend no longer blocks the loop when it is
+  added for a child that is still ending, which the kernel answers with "no such
+  process". That could deadlock: on macOS the end of a terminal session's leader
+  waits for its output to be read, possibly by the blocked thread. The loop now
+  watches `SIGCHLD` for such a wait, leaving the signal's disposition alone.
+  While `SIGCHLD` is ignored (or has `SA_NOCLDWAIT`) such a child leaves no
+  status, and the wait fails with `ProcessNotFound`, possibly before the child
+  has ended. Do not start to ignore `SIGCHLD`, or set `SA_NOCLDWAIT`, while a
+  process wait is pending: one already waiting for an ending child then never
+  completes, and can only be canceled.
 
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
