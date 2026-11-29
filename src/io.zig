@@ -127,8 +127,17 @@ pub fn zioFileToStd(file: zio_fs.File) Io.File {
 /// streaming path, which routes to the thread pool's blocking I/O. With the
 /// poll backend only an unknown route is rejected, which relies on the
 /// flag-smuggling tri-state, so it is disabled there under `no_hacks`.
+///
+/// Outside a task (`debug_io`, or a plain thread) none of this applies: the op
+/// runs synchronously through `ev.executeBlocking`, which reads and writes at
+/// an explicit offset on any handle. Reporting `Unseekable` there would only
+/// put the reader on the streaming path, whose forward `seekBy` seeks the
+/// kernel position from the logical one and so lands past the target by
+/// whatever the reader still has buffered (#958: std's PDB reader got garbage
+/// and overflowed while symbolizing a trace).
 fn positionalUnsupported(file: Io.File) bool {
     if (comptime builtin.os.tag != .windows) return false;
+    if (runtime_mod.getWaitableTaskOrNull() == null) return false;
     if (comptime ev.backend == .iocp) {
         // Checks the flag directly: under `no_hacks`, `flagsReadRoute` would
         // probe the handle, and only "driven by the loop" matters here.
@@ -3309,6 +3318,34 @@ test "io: debug_io answers process paths without a runtime" {
 
     const cwd_len = try std.process.currentPath(debug_io, &buf);
     try std.testing.expect(cwd_len > 0);
+}
+
+test "io: debug_io reads a file at the offsets a reader seeks to" {
+    // What std's PDB reader does while it symbolizes a trace on Windows
+    // (#958): seek forward past the end of the buffer while part of it is
+    // still unread, then back. It used to land past the target there, by the
+    // unread part of the buffer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var data: [20_000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 7 +% i / 251);
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "seek", .{});
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &data, 0);
+    }
+
+    const file = try tmp.dir.openFile(debug_io, "seek", .{});
+    defer file.close(debug_io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.reader(debug_io, &buf);
+    for ([_]usize{ 4096, 8199, 100, 15_000, 15_010, 12 }) |offset| {
+        try reader.seekTo(offset);
+        var got: [16]u8 = undefined;
+        try reader.interface.readSliceAll(&got);
+        try std.testing.expectEqualSlices(u8, data[offset..][0..16], &got);
+    }
 }
 
 test "io: processCurrentPath agrees with the working directory" {

@@ -186,6 +186,23 @@ if [ "$FULL_MODE" = true ]; then
     echo "=== Building examples ==="
     zig build examples
 
+    # Standalone crash tests: programs that install zio.debug_io and then
+    # return an error or panic, checked by how they end and what they print
+    # (see standalone_tests in build.zig). Run natively or under Wine; a
+    # failure there tends to be a hang (a deadlock or a recursive panic), so
+    # the run is bounded when `timeout` is available.
+    if [ "$NO_EXEC" = false ] && [ "$USE_QEMU" = false ]; then
+        echo "=== Running standalone tests ==="
+        STANDALONE_ARGS=(standalone --summary all)
+        [ -n "$TARGET" ] && STANDALONE_ARGS+=("-Dtarget=$TARGET")
+        [ -n "$BACKEND" ] && STANDALONE_ARGS+=("-Dbackend=$BACKEND")
+        [ -n "$SCHEDULING" ] && STANDALONE_ARGS+=("-Dscheduling=$SCHEDULING")
+        [ "$USE_WINE" = true ] && STANDALONE_ARGS+=(-fwine)
+        STANDALONE_TIMEOUT=()
+        command -v timeout >/dev/null && STANDALONE_TIMEOUT=(timeout 600)
+        ${STANDALONE_TIMEOUT[@]+"${STANDALONE_TIMEOUT[@]}"} zig build "${STANDALONE_ARGS[@]}"
+    fi
+
     # Run the stderr locking smoke test on native targets. It exercises the
     # debug_io lockStderr path, which the unit-test runner never installs:
     # logging from tasks, threads and pool workers, a task holding the lock

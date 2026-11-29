@@ -34,6 +34,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- On Windows, with `zio.debug_io` as std's debug Io, a `main` that returned an error
+  panicked with an integer overflow and a recursive panic instead of printing the error
+  return trace (#958). Positional file reads and writes made outside a task, as std's
+  symbolizer makes them to read the PDB, were refused as unseekable, and std's reader then
+  sought to the wrong offsets. They now run at their offset.
 - `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
   locks and touching the scheduler from signal context, which could hang or corrupt the
   executor that the signal interrupted. It now only records the signal, wakes waiting
