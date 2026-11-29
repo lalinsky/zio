@@ -236,7 +236,10 @@ kqueue_fd: i32 = -1,
 waker_ident: usize = undefined,
 poll_queue: std.AutoHashMapUnmanaged(u64, PollEntry) = .empty,
 change_buffer: std.ArrayList(std.c.Kevent) = .empty,
+/// The event list of poll(): `queue_size` long, longer once more changes than
+/// that were buffered for one call.
 events: []std.c.Kevent,
+queue_size: u16,
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
 wall_armed: ?u64 = null,
@@ -287,6 +290,7 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
         .waker_ident = waker_ident,
         .change_buffer = change_buffer,
         .events = events,
+        .queue_size = queue_size,
     };
 
     try self.poll_queue.ensureTotalCapacity(self.allocator, queue_size);
@@ -764,12 +768,20 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
     } else null;
 
     const changes = self.change_buffer.items;
+    // kevent reports a failed change as an event while the event list has room,
+    // and else fails as a whole, which would keep the buffer and fail every
+    // later call in the same way. So offer a slot for every change. Without the
+    // memory for that, fail before the call and keep the changes.
+    const event_count = @max(self.queue_size, changes.len);
+    if (event_count > self.events.len) {
+        self.events = try self.allocator.realloc(self.events, event_count);
+    }
     const rc = std.c.kevent(
         self.kqueue_fd,
         changes.ptr,
         @intCast(changes.len),
         self.events.ptr,
-        @intCast(self.events.len),
+        @intCast(event_count),
         timeout_ptr,
     );
     const n: usize = switch (posix.errno(rc)) {

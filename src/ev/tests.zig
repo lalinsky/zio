@@ -11,6 +11,7 @@ const NetSendTo = @import("completion.zig").NetSendTo;
 const NetPoll = @import("completion.zig").NetPoll;
 const Backend = @import("backend.zig").Backend;
 const PipePoll = @import("completion.zig").PipePoll;
+const ProcessWait = @import("completion.zig").ProcessWait;
 const FileReadStreaming = @import("completion.zig").FileReadStreaming;
 const FileWriteStreaming = @import("completion.zig").FileWriteStreaming;
 const ReadBuf = @import("buf.zig").ReadBuf;
@@ -477,6 +478,75 @@ test "Pipe: write and read" {
     const read_len = try stream_read.getResult();
     try std.testing.expectEqual(write_data.len, read_len);
     try std.testing.expectEqualStrings(write_data, read_data[0..read_len]);
+}
+
+/// Adds a wait for each of `waits` on a process that does not exist, so that
+/// the kernel refuses its registration.
+fn addRefusedWaits(loop: *Loop, waits: []ProcessWait) void {
+    for (waits, 0..) |*wait, i| {
+        wait.* = .init(std.math.maxInt(i32) - @as(i32, @intCast(i)));
+        loop.add(&wait.c);
+    }
+}
+
+fn expectNotFound(waits: []const ProcessWait) !void {
+    for (waits) |*wait| {
+        try std.testing.expectError(error.ProcessNotFound, wait.getResult());
+    }
+}
+
+test "kqueue: more refused registrations than the event list holds all fail" {
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{ .allocator = std.testing.allocator, .queue_size = 4 });
+    defer loop.deinit();
+
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    defer _ = fs.close(pipefd[0]) catch {};
+    defer _ = fs.close(pipefd[1]) catch {};
+    try std.testing.expectEqual(1, posix.system.write(pipefd[1], "x", 1));
+
+    // One more failing change than the event list holds, and a registration
+    // that succeeds in the same call.
+    var first: [5]ProcessWait = undefined;
+    addRefusedWaits(&loop, &first);
+    var beside: PipePoll = .init(pipefd[0], .read);
+    loop.add(&beside.c);
+    try loop.run();
+    try expectNotFound(&first);
+    try beside.getResult();
+
+    // The deletions queued for those registrations fail too, and go out with
+    // more refused registrations than the first call carried.
+    var second: [40]ProcessWait = undefined;
+    addRefusedWaits(&loop, &second);
+    var after: PipePoll = .init(pipefd[0], .read);
+    loop.add(&after.c);
+    try loop.run();
+    try expectNotFound(&second);
+    try after.getResult();
+}
+
+test "kqueue: a poll without memory for the event list keeps the changes" {
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+
+    var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{});
+    var loop: Loop = undefined;
+    try loop.init(.{ .allocator = failing.allocator(), .queue_size = 4 });
+    defer loop.deinit();
+
+    var waits: [9]ProcessWait = undefined;
+    addRefusedWaits(&loop, &waits);
+
+    failing.fail_index = failing.alloc_index;
+    failing.resize_fail_index = failing.resize_index;
+    try std.testing.expectError(error.OutOfMemory, loop.poll(.zero));
+
+    failing.fail_index = std.math.maxInt(usize);
+    failing.resize_fail_index = std.math.maxInt(usize);
+    try loop.run();
+    try expectNotFound(&waits);
 }
 
 test "Pipe: poll for readability" {

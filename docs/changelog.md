@@ -42,6 +42,11 @@ All notable changes to this project will be documented in this file.
   between initializing and deinitializing watchers that could leave the wrong OS signal
   handler installed.
 
+- The kqueue backend no longer fails every poll once more changes than its event
+  list holds (`queue_size`) fail in one call. The list grows to hold a failure for
+  each buffered change; without the memory for that, the poll returns
+  `OutOfMemory` and keeps the changes for the next one.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 
