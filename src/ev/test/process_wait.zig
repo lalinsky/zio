@@ -5,6 +5,8 @@ const ProcessWait = @import("../completion.zig").ProcessWait;
 const ThreadPool = @import("../thread_pool.zig").ThreadPool;
 const Backend = @import("../backend.zig").Backend;
 const kqueue = @import("../backends/kqueue.zig");
+const runtime = @import("../../runtime.zig");
+const process = @import("../../process.zig");
 
 const argv_exit0: []const []const u8 = if (builtin.os.tag == .windows)
     &.{ "cmd.exe", "/c", "exit 0" }
@@ -290,4 +292,152 @@ test "ProcessWait: a registration refused for memory is SystemResources" {
     const event = refusal(child.id.?, .NOMEM);
     _ = Backend.checkCompletion(&wait.c, &event);
     try std.testing.expectError(error.SystemResources, wait.getResult());
+}
+
+const KillState = struct {
+    returned: bool = false,
+};
+
+/// Runs once `childKill` has parked, before the loop polls: has the kernel refuse
+/// the registration, then lets the child end once `childKill` either returned or
+/// waits on a pool worker. A wait on the loop's thread would keep this from
+/// running.
+fn refuseThenRelease(pid: std.c.pid_t, stdin: std.c.fd_t, state: *KillState, ignore_sigchld: bool) !void {
+    // Also on failure, so that the child ends.
+    defer _ = std.c.close(stdin);
+
+    const loop = &runtime.getCurrentExecutor().loop;
+    try std.testing.expectEqual(0, loop.state.pool_inflight);
+    try refuseRegistration(loop, pid);
+    while (!state.returned and loop.state.pool_inflight == 0) try runtime.yield();
+    try std.testing.expect(!state.returned);
+
+    if (ignore_sigchld) {
+        const ignore: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.IGN },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(.CHLD, &ignore, null);
+    }
+}
+
+/// A child for `childKill`: SIGTERM does not end it, the end of its stdin does.
+/// The caller owns `stdin`, which `childKill` therefore does not close.
+const KillTarget = struct {
+    child: std.process.Child,
+    stdin: std.c.fd_t,
+
+    fn spawn(io: std.Io) !KillTarget {
+        var child = try std.process.spawn(io, .{
+            .argv = &.{ "sh", "-c", "trap '' TERM; echo ready; read line; exit 5" },
+            .stdin = .pipe,
+            .stdout = .pipe,
+        });
+        const stdin = child.stdin.?.handle;
+        child.stdin = null;
+        var target: KillTarget = .{ .child = child, .stdin = stdin };
+        errdefer target.discard();
+        var buffer: [16]u8 = undefined;
+        var reader = target.child.stdout.?.reader(io, &buffer);
+        try std.testing.expectEqualStrings("ready", try reader.interface.takeDelimiterExclusive('\n'));
+        return target;
+    }
+
+    /// For a test that failed before `childKill`: ends and reaps the child.
+    fn discard(self: *KillTarget) void {
+        _ = std.c.close(self.stdin);
+        var status: c_int = 0;
+        _ = std.c.waitpid(self.child.id.?, &status, 0);
+        _ = std.c.close(self.child.stdout.?.handle);
+    }
+};
+
+fn expectKillReapsRefusedChild(ignore_sigchld: bool) !void {
+    const rt = try runtime.Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer rt.deinit();
+    const io = rt.io();
+
+    // The disposition is the process's: put it back.
+    var previous: std.posix.Sigaction = undefined;
+    std.posix.sigaction(.CHLD, null, &previous);
+    defer std.posix.sigaction(.CHLD, &previous, null);
+
+    var target = try KillTarget.spawn(io);
+    const pid = target.child.id.?;
+
+    var state: KillState = .{};
+    // The helper closes the child's stdin from here on.
+    var helper = rt.spawn(refuseThenRelease, .{ pid, target.stdin, &state, ignore_sigchld }) catch |err| {
+        target.discard();
+        return err;
+    };
+    defer helper.cancel();
+
+    process.childKill(&target.child);
+    state.returned = true;
+
+    // Asked before the helper is joined: childKill itself must have reaped.
+    var status: c_int = 0;
+    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+    const errno = std.posix.errno(rc);
+    // The helper has closed the child's stdin once joined, so this ends.
+    const helped = helper.join();
+    if (rc == 0) _ = std.c.waitpid(pid, &status, 0);
+    try std.testing.expectEqual(-1, rc);
+    try std.testing.expectEqual(.CHILD, errno);
+    try helped;
+}
+
+test "childKill: a child whose watch was refused is reaped without blocking the loop" {
+    if (Backend != kqueue) return error.SkipZigTest;
+    try expectKillReapsRefusedChild(false);
+}
+
+test "childKill: a refused watch under a SIGCHLD ignored meanwhile still returns" {
+    if (Backend != kqueue) return error.SkipZigTest;
+    try expectKillReapsRefusedChild(true);
+}
+
+/// Has the kernel refuse the registration `childKill` queued before it parked.
+/// On failure closes `stdin` and sets it to -1: the child ends, and so does the
+/// kill that would otherwise watch it for ever.
+fn refuseOnly(pid: std.c.pid_t, stdin: *std.c.fd_t) !void {
+    errdefer {
+        _ = std.c.close(stdin.*);
+        stdin.* = -1;
+    }
+    try refuseRegistration(&runtime.getCurrentExecutor().loop, pid);
+}
+
+test "childKill: without pool workers a refused watch does not wait on the loop's thread" {
+    if (Backend != kqueue) return error.SkipZigTest;
+
+    const rt = try runtime.Runtime.init(std.testing.allocator, .{
+        .executors = .exact(1),
+        .thread_pool = .{ .max_threads = 0 },
+    });
+    defer rt.deinit();
+    const io = rt.io();
+
+    var target = try KillTarget.spawn(io);
+    const pid = target.child.id.?;
+
+    var helper = rt.spawn(refuseOnly, .{ pid, &target.stdin }) catch |err| {
+        target.discard();
+        return err;
+    };
+    defer helper.cancel();
+    // The child cannot end during this: its stdin is open.
+    process.childKill(&target.child);
+
+    var status: c_int = 0;
+    const rc = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+    // Lets the child end, and reaps it.
+    const helped = helper.join();
+    if (target.stdin != -1) _ = std.c.close(target.stdin);
+    if (rc == 0) _ = std.c.waitpid(pid, &status, 0);
+    try helped;
+    // childKill returned with the child alive.
+    try std.testing.expectEqual(0, rc);
 }

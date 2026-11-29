@@ -51,6 +51,12 @@ All notable changes to this project will be documented in this file.
   there, also while the child is still ending. A `waitpid` interrupted by a signal
   is retried instead of failing the wait.
 
+- `childKill` (`std.process.Child.kill`) no longer leaves a zombie when its
+  process watch fails, for example when the kqueue backend's registration is
+  refused: it waits for the child on a thread pool worker. On a runtime without
+  workers (`max_threads` of zero, a single-threaded build) it still returns
+  without that wait, and the child stays unreaped.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 

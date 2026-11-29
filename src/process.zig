@@ -5,10 +5,12 @@ const std = @import("std");
 const builtin = @import("builtin");
 
 const Runtime = @import("runtime.zig").Runtime;
+const getCurrentExecutorOrNull = @import("runtime.zig").getCurrentExecutorOrNull;
 const ev = @import("ev/root.zig");
 const os = @import("os/root.zig");
 const waitForIo = @import("common.zig").waitForIo;
 const waitForIoUncancelable = @import("common.zig").waitForIoUncancelable;
+const blockInPlaceReserved = @import("common.zig").blockInPlaceReserved;
 
 const ProcessHandle = ev.ProcessWait.ProcessHandle;
 
@@ -32,7 +34,40 @@ pub fn childKill(child: *std.process.Child) void {
     sendTermSignal(child.id.?);
     var op = ev.ProcessWait.init(child.id.?);
     waitForIoUncancelable(&op.c);
+    if (builtin.os.tag != .windows) {
+        if (op.getResult()) |_| {} else |err| switch (err) {
+            // There is no status to take: it was taken already, or the kernel
+            // reaps the child itself.
+            error.ProcessNotFound => {},
+            // The watch failed and the child may be unreaped. This is the last
+            // use of its pid, so wait for it, on a pool worker.
+            error.SystemResources, error.Unexpected, error.Canceled => {
+                if (canWaitOffLoop()) blockInPlaceReserved(reap, .{child.id.?});
+            },
+        }
+    }
     childCleanup(child);
+}
+
+/// False on a runtime's thread when its pool has no workers: the pool then runs
+/// its work on the calling thread, where a wait would stop the event loop.
+fn canWaitOffLoop() bool {
+    const executor = getCurrentExecutorOrNull() orelse return true;
+    return executor.runtime.thread_pool.max_threads != 0;
+}
+
+/// Blocks until the process `pid` is reaped, or there is nothing to reap.
+fn reap(pid: ProcessHandle) void {
+    var status: c_int = 0;
+    while (true) {
+        const rc = os.posix.system.waitpid(pid, &status, 0);
+        switch (os.posix.errno(rc)) {
+            // A stop, which a traced process reports unasked, is no end.
+            .SUCCESS => if (status & 0x7f != 0x7f) return,
+            .INTR => {},
+            else => return,
+        }
+    }
 }
 
 fn exitStatusToTerm(status: ev.ProcessWait.ExitStatus) std.process.Child.Term {
