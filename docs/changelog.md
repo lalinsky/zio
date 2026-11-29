@@ -49,6 +49,9 @@ All notable changes to this project will be documented in this file.
 
 - Fixed `std.Io.net.Stream.readWithControl` and `readerWithControl` never receiving control data.
 
+- Fixed a growing coroutine stack overflowing before it reached its maximum size, when the
+  last growth step did not fit in a whole chunk.
+
 - Fixed accept errors that belong to a single queued connection being reported as
   unexpected or fatal, and a crash in accept on Windows.
 
