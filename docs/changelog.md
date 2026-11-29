@@ -35,8 +35,11 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - `ev.PipePoll` on the kqueue backend no longer reports a descriptor the kernel
-  refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
-  for the registration's errno.
+  refuses to watch, such as `/dev/tty` on macOS, as ready. A registration refused
+  with `EINVAL`, as for that device, fails with `error.PollNotSupported`, new in
+  `ev.PipePoll.Error`, without logging; one refused with another errno fails with
+  the error for it. A write registration refused because the read end is already
+  closed (FreeBSD, NetBSD) is still reported as ready.
 
 - `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
   locks and touching the scheduler from signal context, which could hang or corrupt the

@@ -69,12 +69,17 @@ const LogCapture = struct {
 
 var log_capture = LogCapture{};
 
+/// How many messages were logged, captured or not: lets a test show that it
+/// logged nothing.
+pub var logged: std.atomic.Value(usize) = .init(0);
+
 pub fn customLogFn(
     comptime level: std.log.Level,
     comptime scope: @TypeOf(.enum_literal),
     comptime format: []const u8,
     args: anytype,
 ) void {
+    _ = logged.fetchAdd(1, .monotonic);
     log_capture.logFn(level, scope, format, args);
 }
 

@@ -1181,13 +1181,17 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             // so a read or write after it need not report anything.
             if ((event.flags & EV_ERROR) != 0 and event.data != 0) {
                 const errno: net.E = @fromBackingInt(@intCast(@as(i32, @intCast(event.data))));
-                switch (comp.cast(PipePoll).event) {
+                const direction = comp.cast(PipePoll).event;
+                if (direction == .write and isReadEndClosed(errno)) {
+                    comp.setResult(.pipe_poll, {});
+                } else if (errno == .INVAL) {
+                    // A file the filter cannot watch: expected of some devices,
+                    // so it is not reported as unexpected. A registration that
+                    // is itself invalid answers the same and is not told apart.
+                    comp.setError(error.PollNotSupported);
+                } else switch (direction) {
                     .read => comp.setError(fs.errnoToFileReadError(errno)),
-                    .write => if (isReadEndClosed(errno)) {
-                        comp.setResult(.pipe_poll, {});
-                    } else {
-                        comp.setError(fs.errnoToFileWriteError(errno));
-                    },
+                    .write => comp.setError(fs.errnoToFileWriteError(errno)),
                 }
                 return .completed;
             }

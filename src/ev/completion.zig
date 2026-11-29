@@ -2446,7 +2446,13 @@ pub const PipePoll = struct {
     handle: fs.fd_t,
     event: Event,
 
-    pub const Error = fs.FileReadError || fs.FileWriteError || Cancelable;
+    pub const Error = fs.FileReadError || fs.FileWriteError || Cancelable || error{
+        /// The kernel refused to watch the descriptor for this event, so
+        /// nothing tells when it is ready for it. Only the kqueue backend
+        /// reports it, for a registration refused with `EINVAL`, as macOS does
+        /// for `/dev/tty` and `/dev/null`. Nothing is logged.
+        PollNotSupported,
+    };
 
     /// Event to monitor for
     pub const Event = enum {

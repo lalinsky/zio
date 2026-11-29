@@ -520,15 +520,25 @@ test "Pipe: poll on a device kqueue cannot watch fails" {
     try loop.init(.{});
     defer loop.deinit();
 
-    const rc = posix.system.open("/dev/null", .{ .ACCMODE = .RDONLY, .CLOEXEC = true });
+    const rc = posix.system.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
     try std.testing.expect(rc >= 0);
     const fd: fs.fd_t = @intCast(rc);
     defer _ = fs.close(fd) catch {};
 
+    // The test runner counts what is logged.
+    const logged = &@import("root").logged;
+    const before = logged.load(.monotonic);
+
     var read_poll: PipePoll = .init(fd, .read);
     loop.add(&read_poll.c);
     try loop.run();
-    try std.testing.expectError(error.Unexpected, read_poll.getResult());
+    var write_poll: PipePoll = .init(fd, .write);
+    loop.add(&write_poll.c);
+    try loop.run();
+
+    try std.testing.expectEqual(before, logged.load(.monotonic));
+    try std.testing.expectError(error.PollNotSupported, read_poll.getResult());
+    try std.testing.expectError(error.PollNotSupported, write_poll.getResult());
 }
 
 test "Pipe: poll for writability with the read end closed is ready" {
