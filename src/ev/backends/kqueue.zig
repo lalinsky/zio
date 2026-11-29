@@ -1179,28 +1179,49 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             return .completed;
         },
         .process_wait => {
-            // Process exited - call waitpid to get exit status and reap zombie
-            // Following libuv pattern: kevent just notifies us, waitpid gets the status
             const data = comp.cast(ProcessWait);
 
+            // EV_ERROR is a failed registration: nothing watches the process.
+            const refused: ?net.E = if ((event.flags & EV_ERROR) != 0 and event.data != 0)
+                @fromBackingInt(@intCast(@as(i32, @intCast(event.data))))
+            else
+                null;
+            // After NOTE_EXIT, and after ESRCH (the process has ended or is
+            // ending), waitpid waits for the status. After another errno the
+            // process may live on, so only take a status that is already there.
+            const options: c_int = if (refused == null or refused == .SRCH) 0 else posix.system.W.NOHANG;
+
             var status: c_int = 0;
-            const rc = posix.system.waitpid(data.handle, &status, 0);
-            if (rc < 0) {
+            while (true) {
+                const rc = posix.system.waitpid(data.handle, &status, options);
                 switch (posix.errno(rc)) {
-                    .CHILD => comp.setError(error.ProcessNotFound),
-                    else => comp.setError(error.Unexpected),
+                    .SUCCESS => {},
+                    .INTR => continue,
+                    .CHILD => {
+                        comp.setError(error.ProcessNotFound);
+                        return .completed;
+                    },
+                    else => {
+                        comp.setError(error.Unexpected);
+                        return .completed;
+                    },
                 }
-            } else {
-                // Decode wait status (WEXITSTATUS and WTERMSIG equivalent)
-                const ustatus: u32 = @bitCast(status);
-                const exit_code: u8 = @intCast((ustatus >> 8) & 0xff);
-                const signal_num: u8 = @intCast(ustatus & 0x7f);
-                comp.setResult(.process_wait, .{
-                    .code = exit_code,
-                    .signal = if (signal_num != 0) signal_num else null,
-                });
+                // No status yet, which only WNOHANG answers.
+                if (rc == 0) {
+                    comp.setError(if (refused == .NOMEM) error.SystemResources else error.Unexpected);
+                    return .completed;
+                }
+                break;
             }
 
+            // Decode wait status (WEXITSTATUS and WTERMSIG equivalent)
+            const ustatus: u32 = @bitCast(status);
+            const exit_code: u8 = @intCast((ustatus >> 8) & 0xff);
+            const signal_num: u8 = @intCast(ustatus & 0x7f);
+            comp.setResult(.process_wait, .{
+                .code = exit_code,
+                .signal = if (signal_num != 0) signal_num else null,
+            });
             return .completed;
         },
         else => {
