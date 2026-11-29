@@ -34,6 +34,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- `ev.PipePoll` on the kqueue backend no longer reports a descriptor the kernel
+  refuses to watch, such as `/dev/tty` on macOS, as ready. It fails with the error
+  for the registration's errno.
+
 - `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
   locks and touching the scheduler from signal context, which could hang or corrupt the
   executor that the signal interrupted. It now only records the signal, wakes waiting

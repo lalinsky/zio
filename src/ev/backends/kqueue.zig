@@ -852,6 +852,14 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
 
 const CheckResult = enum { completed, requeue };
 
+/// Whether a refused EVFILT_WRITE registration may only say that the pipe's
+/// read end is already closed: FreeBSD answers EPIPE, NetBSD EBADF. That can
+/// race with any registration, and the next write reports it. NetBSD's EBADF
+/// does not tell this from a closed descriptor, whose next write fails too.
+fn isReadEndClosed(errno: net.E) bool {
+    return errno == .PIPE or (builtin.os.tag == .netbsd and errno == .BADF);
+}
+
 fn handleKqueueError(event: *const std.c.Kevent, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
     const has_error = (event.flags & EV_ERROR) != 0;
     const has_eof = (event.flags & EV_EOF) != 0;
@@ -1169,8 +1177,22 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
         .pipe_close => unreachable, // Handled synchronously in submit
         .pipe_create => unreachable, // Handled synchronously in submit
         .pipe_poll => {
-            // For poll operations, any event (error, EOF, or readiness) means "ready"
-            // The actual error (if any) will be discovered on the next read/write
+            // EV_ERROR is a failed registration: nothing watches the descriptor,
+            // so a read or write after it need not report anything.
+            if ((event.flags & EV_ERROR) != 0 and event.data != 0) {
+                const errno: net.E = @fromBackingInt(@intCast(@as(i32, @intCast(event.data))));
+                switch (comp.cast(PipePoll).event) {
+                    .read => comp.setError(fs.errnoToFileReadError(errno)),
+                    .write => if (isReadEndClosed(errno)) {
+                        comp.setResult(.pipe_poll, {});
+                    } else {
+                        comp.setError(fs.errnoToFileWriteError(errno));
+                    },
+                }
+                return .completed;
+            }
+            // Otherwise any event (EOF or readiness) means "ready". The actual
+            // error (if any) will be discovered on the next read/write.
             comp.setResult(.pipe_poll, {});
             return .completed;
         },
