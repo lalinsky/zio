@@ -2015,7 +2015,18 @@ fn processEnviron() std.process.Environ {
         return .{ .block = .global };
     }
     if (builtin.link_libc) {
-        const slice = std.mem.sliceTo(std.c.environ, null);
+        const environ = if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and
+            builtin.abi == .gnu and builtin.link_mode == .dynamic)
+        env: {
+            // ELF2 can leave a null copy of glibc's public environ in the executable.
+            const Env = @TypeOf(std.c.environ);
+            const public = @extern(*const ?Env, .{ .name = "environ", .library_name = "c" });
+            if (public.*) |environ| break :env environ;
+            const address = std.c.dlsym(null, "__environ") orelse return .empty;
+            const storage: *const ?Env = @ptrCast(@alignCast(address));
+            break :env storage.* orelse return .empty;
+        } else std.c.environ;
+        const slice = std.mem.sliceTo(environ, null);
         return .{ .block = .{ .slice = @ptrCast(slice) } };
     }
     return .empty;
