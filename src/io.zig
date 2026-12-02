@@ -2018,7 +2018,13 @@ fn processEnviron() std.process.Environ {
         const environ = if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and
             builtin.abi == .gnu and builtin.link_mode == .dynamic)
         env: {
-            // Honor an application's override of glibc's weak environ symbol.
+            // TODO(zig-0.17): Re-evaluate this workaround with each new Zig
+            // version and drop it once Elf2 no longer leaves environ null, or
+            // once the runtime takes the environment from std.process.Init
+            // (#962). Added in #960.
+
+            // environ is normally set; read it as optional, since the copy
+            // relocation described below can leave it null.
             const Env = @TypeOf(std.c.environ);
             if (@as(*const ?Env, @ptrCast(&std.c.environ)).*) |environ| break :env environ;
 
