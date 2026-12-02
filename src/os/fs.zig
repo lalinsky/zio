@@ -153,11 +153,11 @@ pub const FileStatInfo = struct {
     /// expose this (e.g. Windows).
     block_size: u32,
     /// Access time in nanoseconds since Unix epoch
-    atime: i64,
+    atime: i96,
     /// Modification time in nanoseconds since Unix epoch
-    mtime: i64,
+    mtime: i96,
     /// Change time (POSIX) / Creation time (Windows) in nanoseconds since Unix epoch
-    ctime: i64,
+    ctime: i96,
 };
 
 pub const FileOpenMode = enum {
@@ -2573,8 +2573,8 @@ fn statToFileStat(stat_buf: posix.system.Stat) FileStatInfo {
     };
 }
 
-fn timespecToNanos(ts: posix.system.timespec) i64 {
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+fn timespecToNanos(ts: posix.system.timespec) i96 {
+    return @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 fn statxToFileStat(statx_buf: std.os.linux.Statx) FileStatInfo {
@@ -2603,8 +2603,8 @@ fn statxToFileStat(statx_buf: std.os.linux.Statx) FileStatInfo {
     };
 }
 
-fn statxTimeToNanos(ts: std.os.linux.statx_timestamp) i64 {
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+fn statxTimeToNanos(ts: std.os.linux.statx_timestamp) i96 {
+    return @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 pub fn errnoToFileStatError(errno: posix.system.E) FileStatError {
@@ -3829,4 +3829,21 @@ fn ioctlWindows(handle: fd_t, code: std.os.windows.CTL_CODE, in: []const u8, out
         io_status.Information = 0;
     }
     return io_status;
+}
+
+test "timespecToNanos converts exactly outside the i64 nanosecond range" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Targets with a 32-bit timespec.sec cannot hold the value.
+    const Sec = @TypeOf(@as(posix.system.timespec, undefined).sec);
+    if (@as(i96, std.math.maxInt(Sec)) < 16_000_000_000) return error.SkipZigTest;
+    const ts: posix.system.timespec = .{ .sec = 16_000_000_000, .nsec = 500_000_000 };
+    try std.testing.expectEqual(@as(i96, 16_000_000_000 * std.time.ns_per_s + 500_000_000), timespecToNanos(ts));
+}
+
+test "statxTimeToNanos converts exactly outside the i64 nanosecond range" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var ts: std.os.linux.statx_timestamp = std.mem.zeroes(std.os.linux.statx_timestamp);
+    ts.sec = 16_000_000_000;
+    ts.nsec = 500_000_000;
+    try std.testing.expectEqual(@as(i96, 16_000_000_000 * std.time.ns_per_s + 500_000_000), statxTimeToNanos(ts));
 }

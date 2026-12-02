@@ -34,6 +34,10 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked.
+  `FileStatInfo.atime`, `mtime` and `ctime` are now `i96` nanoseconds, like
+  `std.Io.Timestamp`.
+
 - On Windows, with `zio.debug_io` as std's debug Io, a `main` that returned an error
   panicked with an integer overflow and a recursive panic instead of printing the error
   return trace (#958). Positional file reads and writes made outside a task, as std's
