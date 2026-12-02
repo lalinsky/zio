@@ -34,6 +34,9 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- Opening a directory with `allow_directory = false` returned a file handle instead of
+  `error.IsDir` on backends that open files on the thread pool (#383).
+
 - Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked.
   `FileStatInfo.atime`, `mtime` and `ctime` are now `i96` nanoseconds, like
   `std.Io.Timestamp`.
