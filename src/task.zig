@@ -979,7 +979,6 @@ pub fn spawnTask(
         context_alignment,
         start,
     );
-    errdefer task.destroy();
 
     // +1 ref before the task is reachable by anyone else, to prevent a race
     // where it completes before the caller can take ownership. For a task with
@@ -989,14 +988,38 @@ pub fn spawnTask(
     // node is in the group's list, a concurrent cancel() can pop it and release,
     // and with no ref of our own that would free the task under us.
     task.awaitable.ref_count.incr();
-    errdefer _ = task.awaitable.ref_count.decr();
 
-    if (group) |g| try registerGroupTask(g, &task.awaitable);
-    errdefer if (group) |g| unregisterGroupTask(g, &task.awaitable);
+    if (group) |g| registerGroupTask(g, &task.awaitable) catch |err| {
+        // Not in the group, so no one else has seen the task.
+        _ = task.awaitable.ref_count.decr();
+        task.destroy();
+        return err;
+    };
 
-    try registerTask(rt, task);
+    registerTask(rt, task) catch |err| {
+        releaseUnstartedTask(&task.awaitable, group);
+        return err;
+    };
 
     return task;
+}
+
+/// Drop the spawner's two references to a task that failed to start after
+/// `registerGroupTask` may have made it visible. A concurrent `Group.cancel`
+/// can have popped it from the group and still be canceling it, holding the
+/// group's reference until it releases it, so the task is freed by whoever
+/// drops the last reference rather than destroyed here. Shared with
+/// `spawnBlockingTask`.
+pub fn releaseUnstartedTask(awaitable: *Awaitable, group: ?*Group) void {
+    if (group) |g| {
+        // Drops the group's reference if the node was still in the list;
+        // otherwise the cancel that popped it drops it.
+        unregisterGroupTask(g, awaitable);
+    } else {
+        // The caller's reference; no one else has seen the task.
+        _ = awaitable.ref_count.decr();
+    }
+    awaitable.release();
 }
 
 test "TaskLocal: set/get/clear returns the bound value" {

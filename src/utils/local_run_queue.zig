@@ -313,23 +313,6 @@ pub fn LocalRunQueue(comptime T: type, comptime stealable: bool) type {
             }
         }
 
-        /// Owner-only pop that first lets the caller inspect the head via `runnable`
-        /// (e.g. the per-tick "already ran this tick?" guard) without committing to
-        /// the pop. Returns null if empty or if the head isn't runnable (left in
-        /// place). The predicate is re-checked against the current head on each
-        /// retry, so a racing steal never causes an unchecked node to be popped.
-        pub fn popIf(self: *Self, context: anytype, comptime runnable: fn (@TypeOf(context), *T) bool) ?*T {
-            while (true) {
-                const h = self.loadHead();
-                const t = self.ownTail();
-                if (h == t) return null; // empty
-                const node = self.loadSlot(h);
-                if (!runnable(context, node)) return null; // head not runnable; leave it
-                if (self.casHead(h, h +% 1, true)) return node;
-                // A stealer took slot h; retry and re-check the new head.
-            }
-        }
-
         /// Steal roughly half of `victim`'s tasks into this (the thief's) ring and
         /// return one of them to run immediately; the rest stay in this ring. Runs
         /// on the thief's thread — `self` is the thief's own queue. Mirrors Go's
@@ -538,29 +521,6 @@ test "LocalRunQueue: overflow spills to the overflow queue and everything drains
     }
     try testing.expectEqual(total, count);
     for (seen) |s| try testing.expect(s);
-}
-
-const RejectCtx = struct { reject_id: usize };
-fn notRejected(ctx: RejectCtx, node: *TestNode) bool {
-    return node.id != ctx.reject_id;
-}
-
-test "LocalRunQueue: popIf leaves a non-runnable head in place" {
-    var ov: TestOverflow = .{};
-    var q = TestQueue.init(&ov);
-
-    var nodes: [3]TestNode = undefined;
-    for (&nodes, 0..) |*n, i| {
-        n.* = .{ .id = i };
-        _ = q.push(n);
-    }
-    // Head is id 0; reject it -> popIf returns null and leaves it in place.
-    try testing.expect(q.popIf(RejectCtx{ .reject_id = 0 }, notRejected) == null);
-    try testing.expectEqual(3, q.len());
-    // Accept anything -> pops the head (id 0).
-    const n = q.popIf(RejectCtx{ .reject_id = 999 }, notRejected) orelse return error.Unexpected;
-    try testing.expectEqual(0, n.id);
-    try testing.expectEqual(2, q.len());
 }
 
 test "LocalRunQueue: non-stealable variant pushes, pops, and overflows" {
