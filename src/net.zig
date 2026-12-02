@@ -1236,11 +1236,12 @@ pub const Server = struct {
     /// created some other way needs `setNoDelay` on the listening socket
     /// before connections arrive.
     ///
-    /// `ConnectionAborted` is not reported: it means a connection sitting in the
-    /// accept queue failed before we got to it (aborted or reset by the peer, or
-    /// on Linux a network error pending on it, such as `EHOSTUNREACH`), so the
-    /// next connection is taken instead. The timeout covers the whole call, not
-    /// each attempt, so a stream of aborted connections cannot extend it.
+    /// `ConnectionAborted` is not reported: a connection that failed while
+    /// waiting in the accept queue is skipped and the next one is taken
+    /// instead. Depending on the platform, such a connection can also be
+    /// accepted like any other, and the failure is then reported by a later
+    /// operation on the stream. The timeout covers the whole call, not each
+    /// attempt, so a stream of failed connections cannot extend it.
     ///
     /// The descriptor limits and `SystemResources` are a temporary shortage, so a
     /// server should back off and accept again rather than exit on them.
