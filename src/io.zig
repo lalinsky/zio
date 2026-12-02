@@ -5376,9 +5376,7 @@ test "io: a cancel taken by a group task run on the caller reaches the caller" {
         canceled: std.atomic.Value(u32) = .init(0),
         canceled_after: bool = false,
 
-        const Padding = [@import("task.zig").TaskPool.pool_item_size]u8;
-
-        fn sleeper(t: *@This(), io: Io, _: Padding) Io.Cancelable!void {
+        fn sleeper(t: *@This(), io: Io) Io.Cancelable!void {
             io.sleep(.fromSeconds(5), .awake) catch |err| {
                 _ = t.canceled.fetchAdd(1, .acq_rel);
                 return err;
@@ -5387,13 +5385,11 @@ test "io: a cancel taken by a group task run on the caller reaches the caller" {
 
         fn worker(t: *@This(), io: Io, alloc: *std.testing.FailingAllocator) Io.Cancelable!void {
             // With no memory for the tasks, the group runs them right here.
-            // They take too much for the task pool, so they are not taken
-            // from its free list, but allocated.
             alloc.fail_index = alloc.alloc_index;
             defer alloc.fail_index = std.math.maxInt(usize);
             var group: Io.Group = .init;
-            group.async(io, sleeper, .{ t, io, undefined });
-            group.async(io, sleeper, .{ t, io, undefined });
+            group.async(io, sleeper, .{ t, io });
+            group.async(io, sleeper, .{ t, io });
             group.await(io) catch |err| {
                 t.canceled_after = true;
                 return err;
@@ -5429,9 +5425,7 @@ test "io: a group task run on the caller leaves a cancel the caller took alone" 
         slept: bool = false,
         canceled_after: bool = false,
 
-        const Padding = [@import("task.zig").TaskPool.pool_item_size]u8;
-
-        fn sleeper(t: *@This(), io: Io, _: Padding) Io.Cancelable!void {
+        fn sleeper(t: *@This(), io: Io) Io.Cancelable!void {
             try io.sleep(.fromMilliseconds(10), .awake);
             t.slept = true;
         }
@@ -5444,7 +5438,7 @@ test "io: a group task run on the caller leaves a cancel the caller took alone" 
             alloc.fail_index = alloc.alloc_index;
             defer alloc.fail_index = std.math.maxInt(usize);
             var group: Io.Group = .init;
-            group.async(io, sleeper, .{ t, io, undefined });
+            group.async(io, sleeper, .{ t, io });
             group.await(io) catch {
                 t.canceled_after = true;
             };

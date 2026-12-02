@@ -173,8 +173,6 @@ fn registerBlockingTask(rt: *Runtime, task: *AnyBlockingTask) error{RuntimeShutd
     // finishTask via threadPoolCompletion, and the caller (JoinHandle) ref is added
     // in spawnBlockingTask before submit and dropped by join()/cancel()/detach().
     // The extra incr orphans one reference and leaks the blocking-task allocation.
-    // It is masked for pool-sized tasks (pool.deinit frees the backing buffer) and
-    // only observable for tasks larger than pool_item_size (direct allocator path).
     rt.thread_pool.submit(&task.work);
 }
 

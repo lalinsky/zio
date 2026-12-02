@@ -660,8 +660,7 @@ test "Group: failed spawnBlocking frees the task exactly once" {
     // Make registerBlockingTask fail after the task has already been pushed
     // into the group, which is the state a spawn racing with shutdown ends up
     // in. The group's cleanup and spawnBlockingTask's errdefer must not both
-    // free the task. A large context takes the direct allocator path (over
-    // TaskPool.pool_item_size), so testing.allocator catches a double free.
+    // free the task; testing.allocator catches a double free.
     rt.shutting_down.store(true, .release);
 
     const bigWork = struct {

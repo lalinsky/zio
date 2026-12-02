@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const MemoryPoolAligned = @import("utils/memory_pool.zig").MemoryPoolAligned;
 const ev = @import("ev/root.zig");
 
 const Runtime = @import("runtime.zig").Runtime;
@@ -119,8 +118,7 @@ pub const Closure = struct {
         const context_padding = context_alignment.forward(allocation_size) - allocation_size;
         allocation_size += context_padding + context_len;
 
-        // Allocate task from pool or fallback allocator
-        const allocation = try rt.task_pool.alloc(rt, allocation_size);
+        const allocation = try rt.allocator.alignedAlloc(u8, .fromByteUnits(task_alignment), allocation_size);
 
         return .{
             .closure = .{
@@ -135,8 +133,7 @@ pub const Closure = struct {
     }
 
     pub fn free(self: *const Closure, comptime TaskType: type, rt: *Runtime, task: *TaskType) void {
-        const allocation = self.getAllocationSlice(TaskType, task);
-        rt.task_pool.free(rt, allocation);
+        rt.allocator.free(self.getAllocationSlice(TaskType, task));
     }
 };
 
@@ -1001,44 +998,6 @@ pub fn spawnTask(
 
     return task;
 }
-
-pub const TaskPool = struct {
-    pub const pool_item_size = std.mem.alignForward(usize, @sizeOf(AnyTask) + 128, 128);
-
-    pool: MemoryPoolAligned([pool_item_size]u8, .fromByteUnits(Closure.task_alignment)),
-    mutex: os.Mutex = .init(),
-
-    pub fn init(allocator: std.mem.Allocator) TaskPool {
-        return .{
-            .pool = .init(allocator),
-        };
-    }
-
-    pub fn deinit(self: *TaskPool) void {
-        self.pool.deinit();
-    }
-
-    pub fn alloc(self: *TaskPool, rt: *Runtime, size: usize) ![]align(Closure.task_alignment) u8 {
-        if (size <= pool_item_size) {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            const ptr = try self.pool.create();
-            return ptr;
-        } else {
-            return try rt.allocator.alignedAlloc(u8, .fromByteUnits(Closure.task_alignment), size);
-        }
-    }
-
-    pub fn free(self: *TaskPool, rt: *Runtime, slice: []align(Closure.task_alignment) u8) void {
-        if (slice.len <= pool_item_size) {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.pool.destroy(@ptrCast(slice.ptr));
-        } else {
-            rt.allocator.free(slice);
-        }
-    }
-};
 
 test "TaskLocal: set/get/clear returns the bound value" {
     const rt = try Runtime.init(std.testing.allocator, .{});
