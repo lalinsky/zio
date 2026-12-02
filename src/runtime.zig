@@ -32,7 +32,6 @@ const setupStackGrowth = @import("coro/stack.zig").setupStackGrowth;
 const cleanupStackGrowth = @import("coro/stack.zig").cleanupStackGrowth;
 
 const AnyTask = @import("task.zig").AnyTask;
-const TaskPool = @import("task.zig").TaskPool;
 const spawnTask = @import("task.zig").spawnTask;
 const finishTask = @import("task.zig").finishTask;
 const spawnBlockingTask = @import("blocking_task.zig").spawnBlockingTask;
@@ -1734,7 +1733,6 @@ pub fn sleep(duration: Duration) Cancelable!void {
 pub const Runtime = struct {
     thread_pool: ev.ThreadPool,
     stack_pool: StackPool,
-    task_pool: TaskPool,
     allocator: Allocator,
     options: RuntimeOptions,
 
@@ -1815,7 +1813,6 @@ pub const Runtime = struct {
             .thread_pool = undefined,
             .main_executor = undefined,
             .stack_pool = .init(options.stack_pool),
-            .task_pool = .init(allocator),
             .resolver = if (options.dns.custom_resolver) dns.Resolver.init(allocator) else null,
         };
         errdefer if (self.resolver) |*r| r.deinit();
@@ -2054,9 +2051,6 @@ pub const Runtime = struct {
 
         // Clean up stack pool
         self.stack_pool.deinit();
-
-        // Clean up task pool
-        self.task_pool.deinit();
 
         if (self.resolver) |*r| r.deinit();
 
@@ -2483,12 +2477,8 @@ test "runtime: spawnBlocking does not leak with a large result" {
     const runtime = try Runtime.init(std.testing.allocator, .{ .thread_pool = .{} });
     defer runtime.deinit();
 
-    // Regression test for a blocking-task refcount leak. A large result forces
-    // TaskPool.alloc down the direct allocator path (size > pool_item_size), so
-    // the leaked allocation is reported by testing.allocator. With a small (e.g.
-    // i32) result the task is pool-allocated and the leak is masked by
-    // pool.deinit freeing the pool's backing buffer -- which is why the existing
-    // smoke test did not catch it.
+    // Regression test for a blocking-task refcount leak, reported by
+    // testing.allocator.
     const blockingWork = struct {
         fn call(x: u8) [4000]u8 {
             return @splat(x);

@@ -22,6 +22,13 @@ All notable changes to this project will be documented in this file.
 
 ### Changed
 
+- Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
+  shared by all executors. With a general-purpose allocator that keeps per-thread caches
+  (`std.heap.smp_allocator`, jemalloc), spawning a task is 15-25% faster with several
+  executors, and the memory of finished tasks goes back to the allocator instead of
+  staying in the pool until the runtime is deinitialized. A slow allocator passed to
+  `Runtime.init` now affects every spawn.
+
 - Tasks woken by I/O completions are scheduled as each completion is processed again,
   instead of as one batch per event loop poll with several idle executors woken at once.
   The batch left a small number of busy connections on too few executors (bulk sends on
