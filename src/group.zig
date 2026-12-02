@@ -670,6 +670,50 @@ test "Group: failed spawnBlocking frees the task exactly once" {
     try std.testing.expectError(error.RuntimeShutdown, group.spawnBlocking(bigWork, .{@as([3000]u8, @splat(0))}));
 }
 
+test "Group: a failed spawn leaves a task popped by a concurrent cancel alive until the cancel releases it" {
+    const AnyTask = @import("task.zig").AnyTask;
+    const AnyBlockingTask = @import("blocking_task.zig").AnyBlockingTask;
+    const releaseUnstartedTask = @import("task.zig").releaseUnstartedTask;
+    const getPlacementExecutor = @import("runtime.zig").getPlacementExecutor;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const S = struct {
+        fn start(_: *const anyopaque) void {}
+    };
+
+    for (0..2) |kind| {
+        var group: Group = .init;
+
+        // What spawnTask and spawnBlockingTask do up to queuing the task:
+        // create it, take the group's reference and add it to the group.
+        const awaitable: *Awaitable = if (kind == 0)
+            &(try AnyTask.create(try getPlacementExecutor(rt, .auto), 0, .@"1", &.{}, .@"1", .{ .group = &S.start })).awaitable
+        else
+            &(try AnyBlockingTask.create(rt, 0, .@"1", &.{}, .@"1", .{ .group = &S.start })).awaitable;
+        awaitable.ref_count.incr();
+        try registerGroupTask(&group, awaitable);
+
+        // A Group.cancel on another executor pops the task and now owns the
+        // group's reference, but has not canceled or released it yet.
+        const popped = group.getTasks().popAndSetFlag().?;
+        try std.testing.expect(popped.is_last);
+
+        // Queuing fails (RuntimeShutdown): the spawner's cleanup must not
+        // free the task the cancel still holds.
+        releaseUnstartedTask(awaitable, &group);
+
+        // The cancel goes on, and its release is the one that frees the task.
+        const canceled: *Awaitable = @fieldParentPtr("group_node", popped.node);
+        canceled.cancel();
+        canceled.release();
+
+        group.getTasks().clearFlag();
+        try std.testing.expectEqual(0, group.getState().* & Group.counter_mask);
+    }
+}
+
 test "Group: reusable after wait" {
     const rt = try Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();

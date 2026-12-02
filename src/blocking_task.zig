@@ -11,6 +11,7 @@ const syscall_cancel = @import("os/root.zig").syscall_cancel;
 const Awaitable = @import("awaitable.zig").Awaitable;
 const Closure = @import("task.zig").Closure;
 const finishTask = @import("task.zig").finishTask;
+const releaseUnstartedTask = @import("task.zig").releaseUnstartedTask;
 const Group = @import("group.zig").Group;
 const registerGroupTask = @import("group.zig").registerGroupTask;
 const unregisterGroupTask = @import("group.zig").unregisterGroupTask;
@@ -201,7 +202,6 @@ pub fn spawnBlockingTask(
         context_alignment,
         start,
     );
-    errdefer task.destroy();
 
     task.work.reserve_thread = options.reserve_thread;
 
@@ -209,12 +209,18 @@ pub fn spawnBlockingTask(
     // where it completes before the caller can take ownership. See spawnTask
     // for why this has to come before registerGroupTask.
     task.awaitable.ref_count.incr();
-    errdefer _ = task.awaitable.ref_count.decr();
 
-    if (group) |g| try registerGroupTask(g, &task.awaitable);
-    errdefer if (group) |g| unregisterGroupTask(g, &task.awaitable);
+    if (group) |g| registerGroupTask(g, &task.awaitable) catch |err| {
+        // Not in the group, so no one else has seen the task.
+        _ = task.awaitable.ref_count.decr();
+        task.destroy();
+        return err;
+    };
 
-    try registerBlockingTask(rt, task);
+    registerBlockingTask(rt, task) catch |err| {
+        releaseUnstartedTask(&task.awaitable, group);
+        return err;
+    };
 
     return task;
 }

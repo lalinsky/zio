@@ -41,6 +41,11 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A group spawn that failed with `error.RuntimeShutdown` freed the task even when a
+  concurrent `Group.cancel` had already taken it from the group, which then canceled and
+  released the freed task. The task is now freed by whichever of the two drops the last
+  reference.
+
 - Opening a directory with `allow_directory = false` returned a file handle instead of
   `error.IsDir` on backends that open files on the thread pool (#383).
 
