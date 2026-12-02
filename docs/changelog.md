@@ -6,15 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ### Breaking
 
-- File and directory timestamp error sets (FileSetTimestampsError, and the SetTimestampsError of
-  File and Dir) gained a TimestampOutOfRange member. Setting a timestamp the platform API cannot
-  represent now returns this error instead of panicking on the conversion.
-
 - `CompletionQueue.wait`, `waitTimeout`, and its select result (`CompletionQueue.Result`)
   can now return `error.Interrupted`, so exhaustive switches on their errors need a case
   for it. It is returned only after `CompletionQueue.interrupt` is called.
 
 ### Added
+
+- On Windows, `SignalKind` now has `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_logoff` and
+  `ctrl_shutdown`, with `interrupt` and `terminate` kept as aliases.
 
 - Added `CompletionQueue.interrupt`, which makes the driver's current or next wait return
   `error.Interrupted`. It can be called from any task or thread, so another task can wake
@@ -35,13 +34,22 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
-- Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked (#383 follow-up found while working on it).
+- Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked.
+  `FileStatInfo.atime`, `mtime` and `ctime` are now `i96` nanoseconds, like
+  `std.Io.Timestamp`.
 
-- Setting a file timestamp that the target platform cannot represent no longer panics. On 32-bit
-  Linux, writing back a statx timestamp whose seconds fall outside the i32 range of timespec.sec
-  (before 1901 or after 2038) now returns error.TimestampOutOfRange, and on Windows timestamps
-  outside the FILETIME range (before 1601 or after year 30827) do the same. The std.Io adapters
-  surface these cases as error.Unexpected, matching the existing set of std.Io errors.
+- On Windows, with `zio.debug_io` as std's debug Io, a `main` that returned an error
+  panicked with an integer overflow and a recursive panic instead of printing the error
+  return trace (#958). Positional file reads and writes made outside a task, as std's
+  symbolizer makes them to read the PDB, were refused as unseekable, and std's reader then
+  sought to the wrong offsets. They now run at their offset.
+- `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
+  locks and touching the scheduler from signal context, which could hang or corrupt the
+  executor that the signal interrupted. It now only records the signal, wakes waiting
+  threads with a futex wake, and notifies the executors' loops, which wake the tasks.
+- Fixed `Signal` losing a signal that arrived just as a task started waiting, and a race
+  between initializing and deinitializing watchers that could leave the wrong OS signal
+  handler installed.
 
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
@@ -50,10 +58,16 @@ All notable changes to this project will be documented in this file.
 
 - Fixed `std.Io.net.Stream.readWithControl` and `readerWithControl` never receiving control data.
 
+- Fixed a growing coroutine stack overflowing before it reached its maximum size, when the
+  last growth step did not fit in a whole chunk.
+
 - Fixed accept errors that belong to a single queued connection being reported as
   unexpected or fatal, and a crash in accept on Windows.
 
 - Fixed `Server.accept` not timing out while queued connections kept failing.
+
+- Fixed Windows terminating the process right after delivering a `terminate` signal, before
+  the waiting task could clean up.
 
 - Fixed an operation with a timeout dropping its result when it completed while its task was
   being canceled.
@@ -827,7 +841,7 @@ fixes continue on the `zig-0.16` branch.
 ### Fixed
 
 - Fixed cross-thread I/O cancelation on kqueue backend.
-- Fixed internal I/O opertion accounting on the IOCP backend that could lead to integer underflow in multi-threaded mode.
+- Fixed internal I/O operation accounting on the IOCP backend that could lead to integer underflow in multi-threaded mode.
 - Fixed mapping of `ESPIPE` to `error.Unseekable` to help `std.Io.File.Reader` with mode detection.
 - Fixed macOS-specific `deleteFile` error mapping, to return `error.IsDir` when the path is a directory.
 - Fixed handling of `follow_symlinks`, `path_only`, and `allow_ctty` file open/create flags.
@@ -939,7 +953,7 @@ fixes continue on the `zig-0.16` branch.
 ### Fixed
 
 - Fixed incorrect assert that could panic on a race between task finishing naturally and being cancelled.
-- Added some extra clobbers to context switching asssembly, already implicitly covered by others, but for consistency.
+- Added some extra clobbers to context switching assembly, already implicitly covered by others, but for consistency.
 
 ## [0.8.2] - 2026-02-17
 
@@ -974,7 +988,7 @@ fixes continue on the `zig-0.16` branch.
 
 ### Changed
 
-- Improved our CI setup, run significanly more tests in multi-threaded mode to catch possible race conditions.
+- Improved our CI setup, run significantly more tests in multi-threaded mode to catch possible race conditions.
 
 ### Fixed
 
@@ -1014,7 +1028,7 @@ fixes continue on the `zig-0.16` branch.
 ### Changed
 
 - All timeout parameters now accept `Timeout` instead of `Duration` (#238, #239)
-- Increased default stack committment to 256KiB to avoid stack overflows in the default panic handler
+- Increased default stack commitment to 256KiB to avoid stack overflows in the default panic handler
 - Internal refactoring to reduce memory usage and binary size
 
 ### Fixed
@@ -1041,14 +1055,14 @@ First of all, the codebase has been relicensed under the MIT license.
 
 I replaced `libxev` with a custom I/O event loop, that has better cross-platform support,
 natively supports multiple threads each running its own event loop, supports more filesystem operations,
-consistent timer behavior across platforms, grouped operations, and more. This is avialable in `zio.ev` and
+consistent timer behavior across platforms, grouped operations, and more. This is available in `zio.ev` and
 can be also used separately from the rest of the library. This switch was motivated by with Zig 0.16 which
 removed a lot of lower-level I/O APIs, so it was hard to upgrade `libxev`, but in the end, I'm glad I did it.
 The new event loop is more feature complete, more efficient, and more flexible.
 
 The coroutine library has also been restructured, and it's now available in `zio.coro`.
 I've added support for riscv64 and loongarch64 CPUs. Stack allocation has been completel rewritten,
-it now properly allocates vitual memory from the operating system, marks guard pages and we also have
+it now properly allocates virtual memory from the operating system, marks guard pages and we also have
 signal handlers for growing the virtual memory reservation on demand. Coroutines now start with 64KiB
 of stack space, and grow dynamically as needed.
 
@@ -1062,7 +1076,7 @@ and you want to make sure it gets cancelled if it doesn't complete in a timely m
 in HTTP request handlers.
 
 Many networking APIs now have direct timeout support. Additionally, in `zio.net.Stream.Reader` and
-`zio.net.Stream.Writer`, you can call `setTimeout()` and it will make sure the underlaying 
+`zio.net.Stream.Writer`, you can call `setTimeout()` and it will make sure the underlying 
 `std.Io.Reader` or `std.Io.Writer` doesn't block for too long. This is similar to
 POSIX socket read/write timeouts, but also supports absolute deadlines.
 

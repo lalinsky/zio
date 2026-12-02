@@ -120,7 +120,10 @@ pub const DUPLICATE_SAME_ACCESS: DWORD = 2;
 
 // Console control events
 pub const CTRL_C_EVENT: DWORD = 0;
+pub const CTRL_BREAK_EVENT: DWORD = 1;
 pub const CTRL_CLOSE_EVENT: DWORD = 2;
+pub const CTRL_LOGOFF_EVENT: DWORD = 5;
+pub const CTRL_SHUTDOWN_EVENT: DWORD = 6;
 
 // Generic access rights
 pub const GENERIC_READ: DWORD = 0x80000000;
@@ -261,12 +264,6 @@ pub extern "kernel32" fn SetFileTime(
     lpLastAccessTime: ?*const FILETIME,
     lpLastWriteTime: ?*const FILETIME,
 ) callconv(.winapi) BOOL;
-pub extern "kernel32" fn GetFileTime(
-    hFile: HANDLE,
-    lpCreationTime: ?*FILETIME,
-    lpLastAccessTime: ?*FILETIME,
-    lpLastWriteTime: ?*FILETIME,
-) callconv(.winapi) BOOL;
 
 pub const FILE_BEGIN: DWORD = 0;
 pub const FILE_CURRENT: DWORD = 1;
@@ -319,17 +316,11 @@ pub fn fileTimeToNanos(ft: FILETIME) i96 {
 }
 
 /// Convert nanoseconds since Unix epoch to Windows FILETIME.
-/// Returns error.TimestampOutOfRange for timestamps the FILETIME range
-/// cannot represent: before 1601 or after year 30827. The all-ones ticks
-/// value is also rejected: SetFileTime interprets 0xFFFF...F as a control
-/// value that suppresses later timestamp updates, not as a timestamp.
-pub fn nanosToFileTime(nanos: i96) error{TimestampOutOfRange}!FILETIME {
-    const ticks = @divFloor(nanos, 100) + EPOCH_DIFF;
-    if (ticks < 0 or ticks >= std.math.maxInt(u64)) return error.TimestampOutOfRange;
-    const ticks_u64: u64 = @intCast(ticks);
+pub fn nanosToFileTime(nanos: i96) FILETIME {
+    const ticks: u64 = @intCast(@divFloor(nanos, 100) + EPOCH_DIFF);
     return .{
-        .dwLowDateTime = @truncate(ticks_u64),
-        .dwHighDateTime = @truncate(ticks_u64 >> 32),
+        .dwLowDateTime = @truncate(ticks),
+        .dwHighDateTime = @truncate(ticks >> 32),
     };
 }
 
@@ -1657,19 +1648,4 @@ test "windows: rootLength" {
     // Not a \\?\ path, and a \\?\ path with no drive or share to anchor on.
     try std.testing.expectEqual(null, rootLength(std.unicode.utf8ToUtf16LeStringLiteral("C:\\base")));
     try std.testing.expectEqual(null, rootLength(std.unicode.utf8ToUtf16LeStringLiteral("\\\\?\\Volume{0}\\base")));
-}
-
-test "nanosToFileTime rejects timestamps outside the FILETIME range" {
-    const testing = std.testing;
-    try testing.expectError(error.TimestampOutOfRange, nanosToFileTime(std.math.minInt(i96)));
-    try testing.expectError(error.TimestampOutOfRange, nanosToFileTime(std.math.maxInt(i96)));
-    // The all-ones FILETIME is a control value that asks SetFileTime to
-    // suppress later timestamp updates, not a real timestamp, so it must be
-    // rejected even though it fits in u64.
-    const all_ones_nanos: i96 = (@as(i96, std.math.maxInt(u64)) - EPOCH_DIFF) * 100;
-    try testing.expectError(error.TimestampOutOfRange, nanosToFileTime(all_ones_nanos));
-    // The Unix epoch itself converts exactly.
-    const ft = try nanosToFileTime(0);
-    const ticks: u64 = (@as(u64, ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    try testing.expectEqual(@as(u64, EPOCH_DIFF), ticks);
 }

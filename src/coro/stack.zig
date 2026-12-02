@@ -361,6 +361,8 @@ fn stackExtendPosix(info: *StackInfo, mode: StackExtendMode) error{StackOverflow
     // Calculate new limit based on mode
     const new_limit = switch (mode) {
         .grow => blk: {
+            if (info.limit <= guard_end) return error.StackOverflow;
+
             const chunk_size = 64 * 1024;
             const growth_factor_num = 3;
             const growth_factor_den = 2;
@@ -373,11 +375,8 @@ fn stackExtendPosix(info: *StackInfo, mode: StackExtendMode) error{StackOverflow
             const additional_size = new_committed_size - current_committed;
             const size_to_commit = std.mem.alignForward(usize, additional_size, chunk_size);
 
-            // Check if we have enough uncommitted space
-            if (size_to_commit > info.limit) {
-                return error.StackOverflow;
-            }
-            break :blk info.limit - size_to_commit;
+            // The last step is cut short at the guard page.
+            break :blk @max(info.limit -| size_to_commit, guard_end);
         },
         .full => guard_end, // Commit all the way to guard page
     };
@@ -746,6 +745,24 @@ test "Stack: extend" {
     // Verify we can write to the extended region
     const extended_region: [*]u8 = @ptrFromInt(stack.limit);
     @memset(extended_region[0..1024], 0xAA);
+}
+
+test "Stack: grow commits up to the guard page" {
+    if (builtin.os.tag == .windows or builtin.os.tag == .openbsd) return error.SkipZigTest;
+
+    // 256K does not split into 1.5x steps of 64K chunks, so the last step is short.
+    const maximum_size = 256 * 1024;
+    var stack: StackInfo = undefined;
+    try stackAlloc(&stack, maximum_size, 4096);
+    defer stackFree(stack);
+
+    const guard_end = @intFromPtr(stack.allocation_ptr) + pageSize();
+    while (stack.limit > guard_end) try stackExtend(&stack, .grow);
+    try std.testing.expectEqual(guard_end, stack.limit);
+    try std.testing.expectError(error.StackOverflow, stackExtend(&stack, .grow));
+
+    const usable: [*]u8 = @ptrFromInt(guard_end);
+    @memset(usable[0 .. stack.base - guard_end], 0xAA);
 }
 
 test "Stack: automatic growth" {

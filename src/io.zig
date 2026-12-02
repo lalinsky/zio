@@ -127,8 +127,17 @@ pub fn zioFileToStd(file: zio_fs.File) Io.File {
 /// streaming path, which routes to the thread pool's blocking I/O. With the
 /// poll backend only an unknown route is rejected, which relies on the
 /// flag-smuggling tri-state, so it is disabled there under `no_hacks`.
+///
+/// Outside a task (`debug_io`, or a plain thread) none of this applies: the op
+/// runs synchronously through `ev.executeBlocking`, which reads and writes at
+/// an explicit offset on any handle. Reporting `Unseekable` there would only
+/// put the reader on the streaming path, whose forward `seekBy` seeks the
+/// kernel position from the logical one and so lands past the target by
+/// whatever the reader still has buffered (#958: std's PDB reader got garbage
+/// and overflowed while symbolizing a trace).
 fn positionalUnsupported(file: Io.File) bool {
     if (comptime builtin.os.tag != .windows) return false;
+    if (runtime_mod.getWaitableTaskOrNull() == null) return false;
     if (comptime ev.backend == .iocp) {
         // Checks the flag directly: under `no_hacks`, `flagsReadRoute` would
         // probe the handle, and only "driven by the loop" matters here.
@@ -1621,12 +1630,7 @@ fn dirSetTimestampsImpl(_: ?*anyopaque, dir: Io.Dir, sub_path: []const u8, optio
         .mtime = resolveSetTimestamp(options.modify_timestamp),
     }, .{ .follow_symlinks = options.follow_symlinks });
     try waitForIo(&op.c);
-    op.getResult() catch |err| return switch (err) {
-        // std.Io.Dir.SetTimestampsError has no member for unrepresentable
-        // timestamps; surface it as Unexpected, like error.Unsupported.
-        error.TimestampOutOfRange => error.Unexpected,
-        else => |e| return e,
-    };
+    try op.getResult();
 }
 
 fn dirHardLinkImpl(_: ?*anyopaque, old_dir: Io.Dir, old_sub_path: []const u8, new_dir: Io.Dir, new_sub_path: []const u8, options: Io.Dir.HardLinkOptions) Io.Dir.HardLinkError!void {
@@ -1835,12 +1839,7 @@ fn fileSetTimestampsImpl(_: ?*anyopaque, file: Io.File, options: Io.File.SetTime
         .mtime = resolveSetTimestamp(options.modify_timestamp),
     });
     try waitForIo(&op.c);
-    op.getResult() catch |err| return switch (err) {
-        // std.Io.File.SetTimestampsError has no member for unrepresentable
-        // timestamps; surface it as Unexpected, like error.Unsupported.
-        error.TimestampOutOfRange => error.Unexpected,
-        else => |e| return e,
-    };
+    try op.getResult();
 }
 
 fn fileLockImpl(_: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!void {
@@ -2016,7 +2015,26 @@ fn processEnviron() std.process.Environ {
         return .{ .block = .global };
     }
     if (builtin.link_libc) {
-        const slice = std.mem.sliceTo(std.c.environ, null);
+        const environ = if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and
+            builtin.abi == .gnu and builtin.link_mode == .dynamic)
+        env: {
+            // TODO(zig-0.17): Re-evaluate this workaround with each new Zig
+            // version and drop it once Elf2 no longer leaves environ null, or
+            // once the runtime takes the environment from std.process.Init
+            // (#962). Added in #960.
+
+            // environ is normally set; read it as optional, since the copy
+            // relocation described below can leave it null.
+            const Env = @TypeOf(std.c.environ);
+            if (@as(*const ?Env, @ptrCast(&std.c.environ)).*) |environ| break :env environ;
+
+            // Zig 0.17.1's ELF2 can emit R_X86_64_COPY for environ and leave that copy null.
+            // Looking up __environ by name reaches glibc's initialized pointer in that case.
+            const address = std.c.dlsym(null, "__environ") orelse return .empty;
+            const storage: *const ?Env = @ptrCast(@alignCast(address));
+            break :env storage.* orelse return .empty;
+        } else std.c.environ;
+        const slice = std.mem.sliceTo(environ, null);
         return .{ .block = .{ .slice = @ptrCast(slice) } };
     }
     return .empty;
@@ -3319,6 +3337,34 @@ test "io: debug_io answers process paths without a runtime" {
 
     const cwd_len = try std.process.currentPath(debug_io, &buf);
     try std.testing.expect(cwd_len > 0);
+}
+
+test "io: debug_io reads a file at the offsets a reader seeks to" {
+    // What std's PDB reader does while it symbolizes a trace on Windows
+    // (#958): seek forward past the end of the buffer while part of it is
+    // still unread, then back. It used to land past the target there, by the
+    // unread part of the buffer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var data: [20_000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 7 +% i / 251);
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "seek", .{});
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &data, 0);
+    }
+
+    const file = try tmp.dir.openFile(debug_io, "seek", .{});
+    defer file.close(debug_io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.reader(debug_io, &buf);
+    for ([_]usize{ 4096, 8199, 100, 15_000, 15_010, 12 }) |offset| {
+        try reader.seekTo(offset);
+        var got: [16]u8 = undefined;
+        try reader.interface.readSliceAll(&got);
+        try std.testing.expectEqualSlices(u8, data[offset..][0..16], &got);
+    }
 }
 
 test "io: processCurrentPath agrees with the working directory" {
