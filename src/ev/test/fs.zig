@@ -514,24 +514,19 @@ test "File: opening a FIFO with allow_directory=false is unchanged" {
 
     const cwd = os.fs.cwd();
 
-    // A FIFO opened read-only with no writer blocks in the open. The
-    // directory check must not change that: it runs after the open
-    // succeeds and lets non-directories through untouched.
+    // The directory check runs after the open succeeds and must let a
+    // FIFO through untouched, including its streaming route.
     const path = "test-allow-directory.fifo";
     _ = std.c.unlink(path);
     try std.testing.expectEqual(0, mkfifo(path, 0o600));
     defer _ = std.c.unlink(path);
 
-    // Writer in the background, so the checked open completes.
-    const Writer = struct {
-        fn run(p: []const u8) void {
-            const fd = std.posix.openat(std.posix.AT.FDCWD, p, .{ .ACCMODE = .WRONLY }, 0) catch |err| {
-                std.debug.panic("fifo writer open failed: {}", .{err});
-            };
-            _ = std.posix.system.close(fd);
-        }
-    };
-    var writer_thread = try std.Thread.spawn(.{}, Writer.run, .{path});
+    // Hold a writer open, so the checked read-only open completes whether
+    // or not it blocks. A nonblocking write open needs a reader first.
+    const holder_r = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .RDONLY, .NONBLOCK = true }, 0);
+    defer _ = std.posix.system.close(holder_r);
+    const holder_w = try std.posix.openat(std.posix.AT.FDCWD, path, .{ .ACCMODE = .WRONLY, .NONBLOCK = true }, 0);
+    defer _ = std.posix.system.close(holder_w);
 
     var file_open = ev.FileOpen.init(cwd, path, .{ .mode = .read_only, .allow_directory = false });
     loop.add(&file_open.c);
@@ -555,6 +550,4 @@ test "File: opening a FIFO with allow_directory=false is unchanged" {
     loop.add(&file_close.c);
     try loop.run();
     try file_close.getResult();
-
-    writer_thread.join();
 }

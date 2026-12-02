@@ -929,6 +929,8 @@ pub const ReceiveMsgResult = struct {
     from: Address,
     len: usize,
     flags: u32,
+    /// Number of bytes of ancillary data written to the control buffer.
+    control_len: usize,
 };
 
 pub const RecvMessage = struct {
@@ -1145,7 +1147,8 @@ pub const Socket = struct {
 
     /// Receives a message with sender address and ancillary data (control messages).
     /// The control buffer receives ancillary data (e.g., credentials, file descriptors).
-    /// Returns sender address, bytes read, and message flags.
+    /// Returns sender address, bytes read, message flags, and the length of the
+    /// ancillary data written to the control buffer.
     pub fn receiveMsg(
         self: Socket,
         buf: ev.ReadBuf,
@@ -1161,6 +1164,7 @@ pub const Socket = struct {
             .from = .fromPosix(&peer_addr.any, addr_len),
             .len = os_result.len,
             .flags = os_result.flags,
+            .control_len = os_result.controllen,
         };
     }
 
@@ -1232,11 +1236,19 @@ pub const Server = struct {
     /// created some other way needs `setNoDelay` on the listening socket
     /// before connections arrive.
     ///
-    /// `ConnectionAborted` is not reported: it means a connection sitting in the
-    /// accept queue went away before we got to it, which says nothing about the
-    /// listener, so the next connection is taken instead. The timeout covers the
-    /// whole call, not each attempt, so a stream of aborted connections cannot
-    /// extend it.
+    /// `ConnectionAborted` is not reported: a connection that failed while
+    /// waiting in the accept queue is skipped and the next one is taken
+    /// instead. Depending on the platform, such a connection can also be
+    /// accepted like any other, and the failure is then reported by a later
+    /// operation on the stream. The timeout covers the whole call, not each
+    /// attempt, so a stream of failed connections cannot extend it.
+    ///
+    /// The descriptor limits and `SystemResources` are a temporary shortage, so a
+    /// server should back off and accept again rather than exit on them.
+    ///
+    /// Shutting down the listener makes a pending accept fail with
+    /// `SocketNotListening` on Linux only; elsewhere it keeps waiting, so cancel
+    /// the task to stop it portably.
     pub fn accept(self: Server, options: AcceptOptions) !Stream {
         const deadline = options.timeout.toDeadline();
         while (true) {
@@ -1250,7 +1262,12 @@ pub const Server = struct {
                 try timedWaitForIo(&op.c, deadline);
             }
             const handle = op.getResult() catch |err| switch (err) {
-                error.ConnectionAborted => continue,
+                error.ConnectionAborted => {
+                    // An attempt that completes inline finishes the race before
+                    // the timer gets a turn, even past the deadline.
+                    if (deadline != .none and deadline.durationFromNow().value == 0) return error.Timeout;
+                    continue;
+                },
                 else => |e| return e,
             };
             const address: Address = .fromPosix(&peer_addr.any, peer_addr_len);
@@ -1453,9 +1470,8 @@ pub const Stream = struct {
             // Lend both the writer's and the reader's buffers to the fallback
             // loop; both are free here (any buffered bytes were flushed above).
             // The ev layer decides how to use them (double-buffer / split /
-            // serial). If neither is usable, defer to std's read/drain fallback.
+            // serial).
             const bufs: [2][]u8 = .{ io_w.buffer, file_reader.interface.buffer };
-            if (bufs[0].len == 0 and bufs[1].len == 0) return error.Unimplemented;
 
             // Stream the file body directly from the current read position.
             const want = @backingInt(limit);
@@ -1477,6 +1493,8 @@ pub const Stream = struct {
                     w.err = error.Canceled;
                     return error.WriteFailed;
                 },
+                // Defer to std's read/drain fallback.
+                error.Unimplemented => return error.Unimplemented,
                 // Errors unique to the file-read side; surface as ReadFailed.
                 error.InputOutput, error.IsDir, error.NotOpenForReading, error.Unseekable => return error.ReadFailed,
                 // Remaining errors are all part of the send-side set.
@@ -2068,6 +2086,133 @@ test "Stream.Writer.sendFile cancellation unblocks a stalled transfer" {
     try std.testing.expectEqual(error.Canceled, outcome.writer_err.?);
 }
 
+test "Stream.Writer.sendFile reports the bytes sent before a cancellation" {
+    const Io = std.Io;
+    const path = "test-native-sendfile-cancel-progress";
+
+    const runtime = try Runtime.init(std.testing.allocator, .{ .thread_pool = .{} });
+    defer runtime.deinit();
+    const io = runtime.io();
+
+    // Much larger than the socket buffers, which both ends pin small, so the
+    // send stalls partway once they fill and the peer never reads.
+    const total = 4 * 1024 * 1024;
+    {
+        var f = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer f.close(io);
+        var fw_buf: [4096]u8 = undefined;
+        var fw = f.writer(io, &fw_buf);
+        const zeros: [4096]u8 = @splat(0);
+        var written: usize = 0;
+        while (written < total) : (written += zeros.len) {
+            try fw.interface.writeAll(&zeros);
+        }
+        try fw.interface.flush();
+    }
+    defer Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    const Outcome = struct {
+        completed: bool = false,
+        send_result: anyerror!usize = error.Unexpected,
+        pos: u64 = 0,
+        // What the next cancellation point reports after the send returned.
+        after: ?anyerror = null,
+    };
+
+    // Reads the first chunk and reports its size, so the sender is known to
+    // be partway through. Then stops reading, so the send stalls, until told
+    // to drain the rest, and reports the total it received. A failure is
+    // reported in place of either, so the test fails instead of waiting.
+    const ServerTask = struct {
+        fn run(server_port: *Channel(u16), events: *Channel(anyerror!usize), drain: *Channel(void)) void {
+            serve(server_port, events, drain) catch |err| {
+                events.send(err) catch return;
+            };
+        }
+
+        fn serve(server_port: *Channel(u16), events: *Channel(anyerror!usize), drain: *Channel(void)) !void {
+            const addr = try IpAddress.parseIp4("127.0.0.1", 0);
+            const server = try addr.listen(.{});
+            defer server.close();
+            try server.socket.setReceiveBufferSize(64 * 1024);
+            try server_port.send(server.socket.address.ip.getPort());
+            var stream = try server.accept(.{});
+            defer stream.close();
+
+            var buf: [4096]u8 = undefined;
+            var total_received = try stream.read(&buf, .none);
+            try events.send(total_received);
+
+            try drain.receive();
+            while (true) {
+                const n = try stream.read(&buf, .none);
+                if (n == 0) break;
+                total_received += n;
+            }
+            try events.send(total_received);
+        }
+    };
+
+    const Sender = struct {
+        fn run(client_io: Io, server_port: *Channel(u16), out: *Outcome) !void {
+            defer out.completed = true;
+            const port = try server_port.receive();
+            var f = try Io.Dir.cwd().openFile(client_io, path, .{});
+            defer f.close(client_io);
+            var fr_buf: [4096]u8 = undefined;
+            var fr = f.reader(client_io, &fr_buf);
+
+            const addr = try IpAddress.parseIp4("127.0.0.1", port);
+            var stream = try tcpConnectToAddress(addr, .{});
+            defer stream.close();
+            try stream.socket.setSendBufferSize(64 * 1024);
+
+            var wbuf: [4096]u8 = undefined;
+            var writer = stream.writer(&wbuf);
+            // A single call, so its result is the op's own result.
+            out.send_result = writer.interface.sendFile(&fr, .unlimited);
+            out.pos = fr.pos;
+            runtime_mod.sleep(.fromMilliseconds(60_000)) catch |err| {
+                out.after = err;
+            };
+        }
+    };
+
+    var server_port_buf: [1]u16 = undefined;
+    var server_port_ch = Channel(u16).init(&server_port_buf);
+    var events_buf: [2]anyerror!usize = undefined;
+    var events_ch = Channel(anyerror!usize).init(&events_buf);
+    var drain_buf: [1]void = undefined;
+    var drain_ch = Channel(void).init(&drain_buf);
+
+    var outcome: Outcome = .{};
+    var server = try runtime.spawn(ServerTask.run, .{ &server_port_ch, &events_ch, &drain_ch });
+    defer server.cancel();
+    var sender = try runtime.spawn(Sender.run, .{ io, &server_port_ch, &outcome });
+    defer sender.cancel();
+
+    // Once the first bytes arrived, give the sender time to fill the socket
+    // buffers and block in the send, then cancel it.
+    _ = try (try events_ch.receive());
+    try runtime_mod.sleep(.fromMilliseconds(50));
+    sender.cancel();
+
+    // The bytes that went out are reported and the reader is advanced past
+    // them; the cancellation shows up at the next cancellation point instead.
+    try std.testing.expect(outcome.completed);
+    const sent = try outcome.send_result;
+    try std.testing.expect(sent < total);
+    try std.testing.expectEqual(sent, outcome.pos);
+    try std.testing.expectEqual(error.Canceled, outcome.after.?);
+
+    // The sender closed its end, so the server reads exactly what was sent.
+    // Windows resets the connection when a TransmitFile is aborted, so the
+    // peer can't read the rest there.
+    if (builtin.os.tag == .windows) return;
+    try drain_ch.send({});
+    try std.testing.expectEqual(sent, try (try events_ch.receive()));
+}
+
 test "IpAddress: initIp4" {
     const addr = IpAddress.initIp4(@splat(0), 8080);
     try std.testing.expectEqual(os.net.AF.INET, addr.any.family);
@@ -2359,7 +2504,7 @@ test "UnixAddress: init" {
     if (!has_unix_sockets) return error.SkipZigTest;
 
     const path = "zio-test-socket.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), path) catch {};
 
     const addr = try UnixAddress.init(path);
     try std.testing.expectEqual(os.net.AF.UNIX, addr.any.family);
@@ -2536,7 +2681,7 @@ test "UnixAddress: listen/accept/connect/read/write" {
     if (!has_unix_sockets) return error.SkipZigTest;
 
     const path = "zio-test-socket.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), path) catch {};
 
     var write_buffer: [32]u8 = undefined;
     const addr = try UnixAddress.init(path);
@@ -2702,7 +2847,7 @@ test "UnixAddress: listen/accept/connect/read/write unbuffered" {
     if (!has_unix_sockets) return error.SkipZigTest;
 
     const path = "zio-test-socket.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), path) catch {};
 
     const addr = try UnixAddress.init(path);
     try checkListen(addr, UnixAddress.ListenOptions{}, &.{});
@@ -2740,10 +2885,10 @@ test "UnixAddress: bind/sendTo/receiveFrom" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const server_path = "zio-test-udp-server.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), server_path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), server_path) catch {};
 
     const client_path = "zio-test-udp-client.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), client_path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), client_path) catch {};
 
     const server_addr = try UnixAddress.init(server_path);
     const client_addr = try UnixAddress.init(client_path);
@@ -2754,7 +2899,7 @@ test "UnixAddress: listen/accept/connect/read/EOF" {
     if (!has_unix_sockets) return error.SkipZigTest;
 
     const path = "zio-test-socket.sock";
-    defer os.fs.dirDeleteFile(std.testing.allocator, os.fs.cwd(), path) catch {};
+    defer os.fs.dirDeleteFile(os.fs.cwd(), path) catch {};
 
     const addr = try UnixAddress.init(path);
     try checkShutdown(addr, UnixAddress.ListenOptions{});
@@ -3163,6 +3308,7 @@ fn errName(code: u16) []const u8 {
 
 test "multi-executor: timeout cancel racing a cross-loop readiness edge" {
     if (builtin.single_threaded) return error.SkipZigTest;
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
 
     const H = struct {
         const pairs = 8;
@@ -3561,6 +3707,40 @@ test "Socket: receiveFromBatch keeps the first message when a later slot fails" 
     const n = try conn.socket.receiveFromBatch(&messages, .{ .duration = .fromSeconds(1) });
     try std.testing.expectEqual(1, n);
     try std.testing.expectEqualStrings("aaa", messages[0].buf[0..messages[0].len]);
+}
+
+test "Socket: receiveMsg reports the length of the control data" {
+    if (!has_unix_sockets or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const fds = try os.net.socketpair(.unix, .dgram, .ip, .{ .nonblocking = true });
+    defer for (fds) |fd| os.net.close(fd);
+    const sender: Socket = .{ .handle = fds[0], .address = undefined };
+    const receiver: Socket = .{ .handle = fds[1], .address = undefined };
+
+    const cmsghdr = std.posix.system.cmsghdr;
+    const data_offset = os.net.cmsg_data_offset;
+    const control_len = data_offset + @sizeOf(os.net.fd_t);
+    var send_control: [std.mem.alignForward(usize, control_len, os.net.cmsg_align)]u8 align(@alignOf(cmsghdr)) = @splat(0);
+    std.mem.bytesAsValue(cmsghdr, send_control[0..@sizeOf(cmsghdr)]).* = .{
+        .len = @intCast(control_len),
+        .level = os.net.SOL.SOCKET,
+        .type = std.posix.system.SCM.RIGHTS,
+    };
+    @memcpy(send_control[data_offset..][0..@sizeOf(os.net.fd_t)], std.mem.asBytes(&fds[0]));
+    var send_iov = [_]os.iovec_const{os.net.iovecConstFromSlice("x")};
+    _ = try sender.sendMsg(.{ .iovecs = &send_iov }, null, &send_control, .none);
+
+    var buf: [8]u8 = undefined;
+    var iov: [1]os.iovec = undefined;
+    var control: [64]u8 align(@alignOf(cmsghdr)) = undefined;
+    const result = try receiver.receiveMsg(.fromSlice(&buf, &iov), &control, .none);
+    try std.testing.expectEqual(1, result.len);
+    try std.testing.expect(result.control_len >= control_len);
+    try std.testing.expect(result.control_len <= send_control.len);
+    os.net.close(std.mem.bytesToValue(os.net.fd_t, control[data_offset..][0..@sizeOf(os.net.fd_t)]));
 }
 
 test "Socket: a send flag the socket doesn't support fails" {

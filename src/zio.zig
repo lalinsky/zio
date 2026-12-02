@@ -17,6 +17,7 @@ pub const JoinHandle = runtime.JoinHandle;
 pub const CancelHandle = runtime.CancelHandle;
 pub const Placement = runtime.Placement;
 pub const ExecutorId = runtime.ExecutorId;
+pub const max_executors = runtime.Executor.max_executors;
 
 // Standalone task functions
 pub const spawn = runtime.spawn;
@@ -48,6 +49,7 @@ const common = @import("common.zig");
 pub const Cancelable = common.Cancelable;
 pub const Timeoutable = common.Timeoutable;
 pub const Closeable = common.Closeable;
+pub const Interruptible = common.Interruptible;
 pub const blockInPlace = common.blockInPlace;
 pub const blockInPlaceReserved = common.blockInPlaceReserved;
 

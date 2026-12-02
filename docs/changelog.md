@@ -4,8 +4,230 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Breaking
+
+- `CompletionQueue.wait`, `waitTimeout`, and its select result (`CompletionQueue.Result`)
+  can now return `error.Interrupted`, so exhaustive switches on their errors need a case
+  for it. It is returned only after `CompletionQueue.interrupt` is called.
+
+### Added
+
+- On Windows, `SignalKind` now has `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_logoff` and
+  `ctrl_shutdown`, with `interrupt` and `terminate` kept as aliases.
+
+- Added `CompletionQueue.interrupt`, which makes the driver's current or next wait return
+  `error.Interrupted`. It can be called from any task or thread, so another task can wake
+  the driver, for example to have it cancel one of its operations, without parking an
+  `ev.Async` in the queue. Added the `zio.Interruptible` error set.
+
+### Changed
+
+- Tasks woken by I/O completions are scheduled as each completion is processed again,
+  instead of as one batch per event loop poll with several idle executors woken at once.
+  The batch left a small number of busy connections on too few executors (bulk sends on
+  8 connections ran at about half the throughput on a 48-thread machine) and woke more
+  executors than needed otherwise.
+
+- In the low-level `ev` API, a completion with a null `callback` is no longer delivered
+  through `Loop.nextDispatched()`; only `do_not_call_callbacks` does that. Removed
+  `Loop.takeLastDispatched()`.
+
+### Fixed
+
+- Opening a directory with `allow_directory = false` returned a file handle instead of
+  `error.IsDir` on backends that open files on the thread pool (#383).
+
+- Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked.
+  `FileStatInfo.atime`, `mtime` and `ctime` are now `i96` nanoseconds, like
+  `std.Io.Timestamp`.
+
+- On Windows, with `zio.debug_io` as std's debug Io, a `main` that returned an error
+  panicked with an integer overflow and a recursive panic instead of printing the error
+  return trace (#958). Positional file reads and writes made outside a task, as std's
+  symbolizer makes them to read the PDB, were refused as unseekable, and std's reader then
+  sought to the wrong offsets. They now run at their offset.
+- `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
+  locks and touching the scheduler from signal context, which could hang or corrupt the
+  executor that the signal interrupted. It now only records the signal, wakes waiting
+  threads with a futex wake, and notifies the executors' loops, which wake the tasks.
+- Fixed `Signal` losing a signal that arrived just as a task started waiting, and a race
+  between initializing and deinitializing watchers that could leave the wrong OS signal
+  handler installed.
+
+- `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
+  connection on macOS, is no longer logged as an unexpected error.
+
+- Fixed a crash when `ev.Async.notify` raced with its loop finishing and being deinitialized.
+
+- Fixed `std.Io.net.Stream.readWithControl` and `readerWithControl` never receiving control data.
+
+- Fixed a growing coroutine stack overflowing before it reached its maximum size, when the
+  last growth step did not fit in a whole chunk.
+
+- Fixed accept errors that belong to a single queued connection being reported as
+  unexpected or fatal, and a crash in accept on Windows.
+
+- Fixed `Server.accept` not timing out while queued connections kept failing.
+
+- Fixed Windows terminating the process right after delivering a `terminate` signal, before
+  the waiting task could clean up.
+
+- Fixed an operation with a timeout dropping its result when it completed while its task was
+  being canceled.
+
+- Fixed `Socket.receiveMsg` not returning the length of the received control data.
+
+- Fixed a `std.Io` stream read on a connection that timed out reporting `ConnectionResetByPeer`
+  and not `ConnectionTimedOut`.
+
+- Fixed a crash when `std.Io.swapCancelProtection` unblocked cancellation that was not blocked.
+
+## [0.20.1] - 2026-11-12
+
+### Fixed
+
+- Fixed a deadlock when printing a stack trace through `debug_io` while the runtime
+  uses an allocator that captures stack traces, such as `std.heap.SafeAllocator`.
+
+## [0.20.0] - 2026-11-11
+
+### Breaking
+
 - Zig 0.17 is now required. For Zig 0.16, use the v0.19.x releases or the `zig-0.16`
   branch.
+
+- `ev.ThreadPool.init` no longer takes an allocator, and its `scale_threshold` option
+  is removed. The default `max_threads` is now 512 instead of twice the CPU count:
+  workers can stay blocked on I/O indefinitely, so CPU count does not reflect the
+  capacity needed to keep unrelated operations moving. The limit remains configurable.
+
+- `File.pollable`, `ev.FileOpenResult.pollable`, and the streaming operations' `pollable`
+  fields are replaced by `streaming_route`, distinguishing event-loop file I/O from
+  pollable handles and blocking thread-pool I/O.
+
+- `zio.select` now enforces a compile-time limit of 64 futures.
+
+### Added
+
+- Added `JoinHandle.requestCancel` and `CancelHandle` for requesting cancellation without
+  waiting. A `CancelHandle` can cancel a task from another task or thread without owning
+  its result; release it with `deinit` before shutting down the runtime.
+
+- Added the `debug_cancel` option to report tasks that swallow `error.Canceled` and then
+  block again, with stack traces showing where cancellation was delivered and where the
+  task is waiting.
+
+- Added `local_address` to `IpAddress.ConnectOptions`, including hostname connections,
+  to select the source IP address and optionally the source port.
+
+- Added `Dir.sync` to make directory entry changes durable on POSIX, and `File.syncRange`
+  to start writeback of a file range on Linux ahead of a final `sync`.
+
+- Added `CompletionQueue.submitAndWait` to run one event loop operation with cancellation
+  and timeout support without creating a queue.
+
+- Implemented file-to-socket transfers through `std.Io`'s `sendFile`, using native
+  transfers where supported (including unbuffered readers) and buffered copying otherwise.
+
+- Wine is now a supported platform, tested in CI alongside native Windows.
+
+### Changed
+
+- Accepted TCP sockets now inherit `TCP_NODELAY` from the listener instead of setting
+  it on each connection. Zio's `listen` enables it automatically; callers supplying
+  their own listener must set it themselves (#870).
+
+- Reduced task scheduling and coroutine stack allocation overhead in spawn-heavy programs,
+  especially with many executors. Stack caching is configurable through
+  `RuntimeOptions.stack_pool.local_cache`.
+
+- Accept loops drain waiting connections with fewer scheduler round trips, including an
+  io_uring optimization on Linux 6.10 and later.
+
+- `std.Io` datagram sends now use `sendmmsg` batches on Linux, FreeBSD and NetBSD.
+  The new `ev.NetSendMmsg` operation exposes batched sends to event loop users.
+
+- Repeatedly updating an `AutoCancel` deadline now avoids unnecessary timer removal and
+  reinsertion. Event loop users can also extend an armed timer with `Timer.extend`.
+
+- `Duration.parse` now accepts `0`, a leading `+`, fractions such as `.5s` and `1.s`,
+  and the microsecond units `µs` and `μs`.
+
+- Unexpected OS errors now log their error code in release builds too.
+
+### Fixed
+
+- Fixed `blockInPlace` panicking or returning an uninitialized result when called by
+  a task with pending cancellation, also affecting hostname lookup and random data.
+
+- Fixed a data race in the work-stealing run queue reported by ThreadSanitizer (#911).
+
+- File path resolution on macOS and the BSDs now honors cancellation.
+
+- Fixed FreeBSD batched datagram sends and receives reporting incorrect counts on
+  big-endian systems (#845).
+
+- Socket sends denied with `EPERM` now report `error.AccessDenied`, and `std.Io` Unix
+  socket connections with no listener report `error.ConnectionRefused`.
+
+- Fixed cancellation being lost when joining or canceling a child task that swallowed
+  its cancellation, or when `std.Io.Group.async` ran a task inline after failing to spawn it
+  ([upstream issue](https://codeberg.org/ziglang/zig/issues/37192)).
+
+- An `AutoCancel` or `withTimeout` deadline that passes after the guarded operation
+  finishes no longer cancels the task's next operation.
+
+- File transfers now report partial progress when an error or cancellation interrupts
+  the transfer, keeping the reader position consistent with the bytes sent. `std.Io`
+  batches also return completed results when cancellation races completion. Pending
+  cancellation is preserved for the next cancellation point (#885, #886).
+
+- `std.Io` `sendManyTimeout` now preserves the count of messages already sent on timeout
+  or cancellation and uses one deadline for the whole send.
+
+- Fixed crashes and hangs when socket cancellation races completion on epoll or kqueue,
+  and when a mutex, channel, timer or I/O wake races a task finishing (#880).
+
+- Fixed a `select` hang when an event fires and is reset while its futures are being
+  re-checked.
+
+- Without work stealing, a task spawning on a busy executor yielded after every spawn,
+  so an accept loop could leave new connections waiting for seconds (#873).
+
+- Fixed tasks waiting for seconds under sustained load after overflowing an executor's
+  run queue, including long delays with pinned scheduling.
+
+- The blocking thread pool now adds workers when queued jobs cannot be served by idle
+  workers, so a blocked stdin read no longer stalls stdout or stderr writes. Retired
+  workers no longer leak their thread stacks, and cancellation no longer targets a
+  worker that has already exited (#839, #879).
+
+- On Windows, canceling synchronous pipe and standard-handle reads or writes now
+  interrupts the blocked I/O. Streaming reads, writes and seeks on files opened with
+  IOCP now work (#738).
+
+- Fixed io_uring accepting blocking sockets that leaked into child processes, ignoring
+  send flags other than `no_signal`, and ignoring the `direct` file open/create option.
+
+- On Windows, connecting an explicitly bound socket now works, and ICMP errors from an
+  earlier UDP send no longer fail an unrelated receive.
+
+- Fixed task lifetime races when spawning into a group, including while it is being
+  canceled, and runtime teardown racing Windows DNS or console callbacks or Unix signal
+  delivery. Safe builds also detect external threads still waking tasks during teardown
+  (#904, #905).
+
+- Fixed logging from thread-pool workers potentially deadlocking against a task holding
+  stderr.
+
+- `File.sync` on macOS now flushes the drive's write cache with `F_FULLFSYNC`, falling
+  back to `fsync` on filesystems that do not support it.
+
+- IP parsing now accepts IPv4-embedded IPv6 addresses and rejects malformed addresses,
+  loose port syntax and IPv4 octets with leading zeros. The built-in DNS resolver also
+  correctly handles `/etc/hosts` comments beginning inside a field.
+
+## [0.19.1] - 2026-10-06
 
 ### Changed
 
@@ -15,79 +237,10 @@ All notable changes to this project will be documented in this file.
   waits up to 40ms for the peer's delayed ACK. `Socket.setNoDelay(false)` turns it back
   on, and the new `Socket.getNoDelay` reports the setting.
 
-- `Socket.sendMany` now sends datagrams in batches with `sendmmsg` on Linux, FreeBSD
-  and NetBSD, instead of one `sendmsg` and event loop round trip per datagram.
-
-- `ev.ThreadPool.init` no longer takes an allocator.
-
-- Spawning and finishing a task no longer updates a counter shared by all executors,
-  which slowed down spawn-heavy programs on many cores.
-
-- The blocking thread pool now starts a new thread whenever no idle one can take a job,
-  up to a default `max_threads` of 512 (was twice the CPU count). The `scale_threshold`
-  option is removed.
-
-### Added
-
-- Added `local_address` to `IpAddress.ConnectOptions`, to connect from a specific local
-  address.
-
-- Added `Dir.sync`, to make files created, renamed or deleted in a directory durable.
-
-- Wine is now a supported platform, tested in CI alongside native Windows.
-
-- Added `CompletionQueue.submitAndWait`, to run a single event loop operation from a task
-  without setting up a queue.
-
-- Added `File.syncRange`, a wrapper for Linux's `sync_file_range`, to start writeback of
-  a byte range ahead of a `sync`.
-
 ### Fixed
-
-- Opening a directory with `allow_directory = false` returned a file handle instead of
-  `error.IsDir` on backends that open files on the thread pool (#383).
-
-- `std.Io` `sendManyTimeout` lost the count of messages already sent when it timed out or
-  was canceled, and restarted the timeout for each message.
-
-- An `AutoCancel` or `withTimeout` deadline that passed just after the operation finished
-  no longer fails the task's next operation with `error.Canceled`.
-
-- On Windows, canceling a read or write of stdin, stdout or another synchronous pipe
-  waited until it finished, such as a stdin read until the user pressed Enter.
-
-- A cancel was lost when `std.Io.Group.async` could not spawn its task and ran it on the
-  caller instead.
-
-- Canceling a blocking call on a thread-pool worker could interrupt a worker thread that had
-  already exited.
-
-- On Windows, a streaming read or write of a file opened with the IOCP backend, as
-  `Dir.writeFile` and `File.readStreaming` do, failed with `error.Unexpected` (#738).
-
-- Sockets accepted with the io_uring backend were blocking and leaked into child processes,
-  and on Windows a socket bound before `connect` failed to connect.
-
-- Under sustained load, tasks that overflowed an executor's run queue could wait until the
-  load dropped, stalling some connections for seconds.
-
-- Each thread-pool worker that retired after its idle timeout leaked its thread stack (#879).
-
-- The io_uring backend ignored every send flag except `no_signal`, so a flag such as `oob`
-  or `eor` had no effect.
-
-- With pinned scheduling, tasks that overflowed a busy executor's run queue were taken back
-  one per poll, so with many busy connections some waited hundreds of milliseconds.
-
-- `File.sync` on macOS now uses `F_FULLFSYNC`, so synced data is flushed out of the
-  drive's write cache too, as on other systems. It falls back to `fsync` on filesystems
-  that don't support it.
 
 - Fixed a panic in `Runtime.init` with more than one executor when logging through
   `zio.debug_io` (#804).
-
-- On Windows, writes to stdout or stderr could wait until a pending stdin read finished,
-  because the thread pool queued them behind it (#839).
 
 ## [0.19.0] - 2026-10-05
 
@@ -691,7 +844,7 @@ fixes continue on the `zig-0.16` branch.
 ### Fixed
 
 - Fixed cross-thread I/O cancelation on kqueue backend.
-- Fixed internal I/O opertion accounting on the IOCP backend that could lead to integer underflow in multi-threaded mode.
+- Fixed internal I/O operation accounting on the IOCP backend that could lead to integer underflow in multi-threaded mode.
 - Fixed mapping of `ESPIPE` to `error.Unseekable` to help `std.Io.File.Reader` with mode detection.
 - Fixed macOS-specific `deleteFile` error mapping, to return `error.IsDir` when the path is a directory.
 - Fixed handling of `follow_symlinks`, `path_only`, and `allow_ctty` file open/create flags.
@@ -803,7 +956,7 @@ fixes continue on the `zig-0.16` branch.
 ### Fixed
 
 - Fixed incorrect assert that could panic on a race between task finishing naturally and being cancelled.
-- Added some extra clobbers to context switching asssembly, already implicitly covered by others, but for consistency.
+- Added some extra clobbers to context switching assembly, already implicitly covered by others, but for consistency.
 
 ## [0.8.2] - 2026-02-17
 
@@ -838,7 +991,7 @@ fixes continue on the `zig-0.16` branch.
 
 ### Changed
 
-- Improved our CI setup, run significanly more tests in multi-threaded mode to catch possible race conditions.
+- Improved our CI setup, run significantly more tests in multi-threaded mode to catch possible race conditions.
 
 ### Fixed
 
@@ -878,7 +1031,7 @@ fixes continue on the `zig-0.16` branch.
 ### Changed
 
 - All timeout parameters now accept `Timeout` instead of `Duration` (#238, #239)
-- Increased default stack committment to 256KiB to avoid stack overflows in the default panic handler
+- Increased default stack commitment to 256KiB to avoid stack overflows in the default panic handler
 - Internal refactoring to reduce memory usage and binary size
 
 ### Fixed
@@ -905,14 +1058,14 @@ First of all, the codebase has been relicensed under the MIT license.
 
 I replaced `libxev` with a custom I/O event loop, that has better cross-platform support,
 natively supports multiple threads each running its own event loop, supports more filesystem operations,
-consistent timer behavior across platforms, grouped operations, and more. This is avialable in `zio.ev` and
+consistent timer behavior across platforms, grouped operations, and more. This is available in `zio.ev` and
 can be also used separately from the rest of the library. This switch was motivated by with Zig 0.16 which
 removed a lot of lower-level I/O APIs, so it was hard to upgrade `libxev`, but in the end, I'm glad I did it.
 The new event loop is more feature complete, more efficient, and more flexible.
 
 The coroutine library has also been restructured, and it's now available in `zio.coro`.
 I've added support for riscv64 and loongarch64 CPUs. Stack allocation has been completel rewritten,
-it now properly allocates vitual memory from the operating system, marks guard pages and we also have
+it now properly allocates virtual memory from the operating system, marks guard pages and we also have
 signal handlers for growing the virtual memory reservation on demand. Coroutines now start with 64KiB
 of stack space, and grow dynamically as needed.
 
@@ -926,7 +1079,7 @@ and you want to make sure it gets cancelled if it doesn't complete in a timely m
 in HTTP request handlers.
 
 Many networking APIs now have direct timeout support. Additionally, in `zio.net.Stream.Reader` and
-`zio.net.Stream.Writer`, you can call `setTimeout()` and it will make sure the underlaying 
+`zio.net.Stream.Writer`, you can call `setTimeout()` and it will make sure the underlying 
 `std.Io.Reader` or `std.Io.Writer` doesn't block for too long. This is similar to
 POSIX socket read/write timeouts, but also supports absolute deadlines.
 

@@ -873,7 +873,7 @@ fn sendFlagsToMsg(flags: net.SendFlags) windows.DWORD {
     return 0;
 }
 
-fn submitAccept(self: *Self, state: *LoopState, data: *NetAccept) !void {
+fn submitAccept(self: *Self, state: *LoopState, data: *NetAccept) NetAccept.Error!void {
     // Get socket address to determine address family
     var addr_buf align(@alignOf(windows.sockaddr.in6)) = @as([128]u8, @splat(0));
     var addr_len: i32 = addr_buf.len;
@@ -882,7 +882,7 @@ fn submitAccept(self: *Self, state: *LoopState, data: *NetAccept) !void {
         @ptrCast(&addr_buf),
         &addr_len,
     ) != 0) {
-        return error.Unexpected;
+        return net.errnoToAcceptError(windows.WSAGetLastError());
     }
 
     const family: u16 = @as(*const windows.sockaddr, @ptrCast(&addr_buf)).family;
@@ -894,7 +894,20 @@ fn submitAccept(self: *Self, state: *LoopState, data: *NetAccept) !void {
     const exts = self.shared_state.exts;
 
     // Create new socket for the accepted connection (same family as listening socket)
-    const accept_socket = try net.socket(@fromBackingInt(@intCast(family)), .stream, .ip, data.flags);
+    const accept_socket = net.socket(@fromBackingInt(@intCast(family)), .stream, .ip, data.flags) catch |err| return switch (err) {
+        error.ProcessFdQuotaExceeded,
+        error.SystemFdQuotaExceeded,
+        error.SystemResources,
+        error.Canceled,
+        error.Unexpected,
+        => |e| e,
+        // The family is the listener's, so it is the listener that AcceptEx
+        // cannot serve.
+        error.AddressFamilyUnsupported,
+        error.ProtocolNotSupported,
+        => error.OperationNotSupported,
+        error.PermissionDenied => error.Unexpected,
+    };
     errdefer net.close(accept_socket);
 
     // Publish the accepted socket into the op BEFORE issuing AcceptEx (#530). The
@@ -944,7 +957,6 @@ fn submitAccept(self: *Self, state: *LoopState, data: *NetAccept) !void {
         if (err != .IO_PENDING) {
             // Real error - complete immediately with error
             net.close(accept_socket);
-            log.err("AcceptEx failed: {}", .{err});
             data.c.setError(net.errnoToAcceptError(err));
             state.markCompletedFromBackend(&data.c);
             return;
@@ -1958,10 +1970,10 @@ fn processCompletion(self: *Self, state: *LoopState, entry: *const windows.OVERL
                 );
 
                 if (setsockopt_result == windows.SOCKET_ERROR) {
-                    // setsockopt failed - close the socket and report error
-                    const err = windows.WSAGetLastError();
+                    // AcceptEx succeeded, so the listener is fine and the failure
+                    // belongs to this connection alone.
                     net.close(data.result_private_do_not_touch);
-                    c.setError(net.errnoToAcceptError(err));
+                    c.setError(error.ConnectionAborted);
                 } else {
                     // Parse the address buffer to get the peer address
                     if (data.addr) |user_addr| {
@@ -2078,13 +2090,23 @@ fn processCompletion(self: *Self, state: *LoopState, entry: *const windows.OVERL
                 &flags,
             );
 
+            // A failed chunk still reports the bytes it sent before it
+            // stopped, in the completion entry; WSAGetOverlappedResult leaves
+            // its count unset on failure.
+            const chunk_sent: windows.DWORD = if (result == windows.FALSE) entry.dwNumberOfBytesTransferred else bytes_transferred;
+            data.internal.total += chunk_sent;
+            data.internal.left -= chunk_sent;
+
             if (result == windows.FALSE) {
-                const err = windows.WSAGetLastError();
-                c.setError(net.errnoToSendError(err));
+                const err = net.errnoToSendError(windows.WSAGetLastError());
+                // An error only wins when nothing was sent (see NetSendFile).
+                if (data.internal.total > 0) {
+                    c.setResult(.net_send_file, data.internal.total);
+                } else {
+                    c.setError(err);
+                }
                 state.markCompletedFromBackend(c);
             } else {
-                data.internal.total += bytes_transferred;
-                data.internal.left -= bytes_transferred;
                 if (data.internal.left == 0) {
                     // Whole requested range sent.
                     c.setResult(.net_send_file, data.internal.total);
@@ -2094,7 +2116,8 @@ fn processCompletion(self: *Self, state: *LoopState, entry: *const windows.OVERL
                     // re-arm. CancelIoEx already returned NOT_FOUND (the chunk
                     // had already completed), so we must check the flag here to
                     // avoid issuing a new TransmitFile that no cancel will reach.
-                    c.setError(error.Canceled);
+                    // The chunks already sent are the result.
+                    c.setResult(.net_send_file, data.internal.total);
                     state.markCompletedFromBackend(c);
                 } else if (self.armNetSendFile(data)) |armed| {
                     // File larger than the per-call cap: next chunk is in flight,
@@ -2105,7 +2128,11 @@ fn processCompletion(self: *Self, state: *LoopState, entry: *const windows.OVERL
                         state.markCompletedFromBackend(c);
                     }
                 } else |err| {
-                    c.setError(err);
+                    if (data.internal.total > 0) {
+                        c.setResult(.net_send_file, data.internal.total);
+                    } else {
+                        c.setError(err);
+                    }
                     state.markCompletedFromBackend(c);
                 }
             }

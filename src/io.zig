@@ -127,8 +127,17 @@ pub fn zioFileToStd(file: zio_fs.File) Io.File {
 /// streaming path, which routes to the thread pool's blocking I/O. With the
 /// poll backend only an unknown route is rejected, which relies on the
 /// flag-smuggling tri-state, so it is disabled there under `no_hacks`.
+///
+/// Outside a task (`debug_io`, or a plain thread) none of this applies: the op
+/// runs synchronously through `ev.executeBlocking`, which reads and writes at
+/// an explicit offset on any handle. Reporting `Unseekable` there would only
+/// put the reader on the streaming path, whose forward `seekBy` seeks the
+/// kernel position from the logical one and so lands past the target by
+/// whatever the reader still has buffered (#958: std's PDB reader got garbage
+/// and overflowed while symbolizing a trace).
 fn positionalUnsupported(file: Io.File) bool {
     if (comptime builtin.os.tag != .windows) return false;
+    if (runtime_mod.getWaitableTaskOrNull() == null) return false;
     if (comptime ev.backend == .iocp) {
         // Checks the flag directly: under `no_hacks`, `flagsReadRoute` would
         // probe the handle, and only "driven by the loop" matters here.
@@ -357,7 +366,7 @@ fn awaitOrCancel(any_future: *Io.AnyFuture, result: []u8, should_cancel: bool) v
         awaitable.cancel();
     }
 
-    _ = select.waitUntilComplete(awaitable);
+    select.waitUntilComplete(awaitable);
 
     @memcpy(result, awaitable.getResultSlice());
 
@@ -448,16 +457,8 @@ fn recancelImpl(_: ?*anyopaque) void {
 }
 
 fn swapCancelProtectionImpl(_: ?*anyopaque, new: Io.CancelProtection) Io.CancelProtection {
-    switch (new) {
-        .blocked => {
-            beginShield();
-            return .unblocked;
-        },
-        .unblocked => {
-            endShield();
-            return .blocked;
-        },
-    }
+    const task = runtime_mod.getCurrentTaskOrNull() orelse return .unblocked;
+    return task.swapCancelProtection(new);
 }
 
 fn checkCancelImpl(_: ?*anyopaque) Io.Cancelable!void {
@@ -533,12 +534,11 @@ fn operateInner(operation: Io.Operation, timeout: time.Timeout, clock: time.Cloc
         },
         .net_send => |*o| return .{ .net_send = try netSendOpImpl(o.socket_handle, o.messages, o.flags, timeout, clock) },
         .net_read => |*o| return .{ .net_read = result: {
-            const n = netReadOpImpl(o.socket_handle, o.data, timeout, clock) catch |err| switch (err) {
+            break :result netReadOpImpl(o.socket_handle, o.data, o.control, timeout, clock) catch |err| switch (err) {
                 error.Canceled => |e| return e,
                 error.Timeout => |e| return e,
                 else => |e| break :result e,
             };
-            break :result .{ .data_len = n };
         } },
         .net_write => |*o| return .{ .net_write = result: {
             const n = netWriteOpImpl(o.socket_handle, o.header, o.data, o.splat, timeout, clock) catch |err| switch (err) {
@@ -641,7 +641,10 @@ const BatchCompletionData = union(Io.Operation.Tag) {
         message: *Io.net.OutgoingMessage,
     },
     net_read: struct {
-        op: ev.NetRecv,
+        op: union(enum) {
+            recv: ev.NetRecv,
+            recvmsg: ev.NetRecvMsg,
+        },
         iovecs: [max_iovecs_len]os_net.iovec,
     },
     net_write: struct {
@@ -657,7 +660,9 @@ const BatchCompletionData = union(Io.Operation.Tag) {
             .device_io_control => |*d| &d.op.c,
             .net_receive => |*d| &d.op.c,
             .net_send => |*d| &d.op.c,
-            .net_read => |*d| &d.op.c,
+            .net_read => |*d| switch (d.op) {
+                inline else => |*op| &op.c,
+            },
             .net_write => |*d| &d.op.c,
         };
     }
@@ -839,6 +844,13 @@ fn batchAwaitConcurrentImpl(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io
             },
             error.Canceled => {
                 batchCancelPending(batch, state);
+                // Operations that completed regardless are results the caller
+                // must see, so they are returned and the cancellation is left
+                // for the next cancellation point.
+                if (batch.completed.head != .none) {
+                    runtime_mod.recancel();
+                    return;
+                }
                 return error.Canceled;
             },
         };
@@ -968,12 +980,14 @@ fn initBatchOperation(data: *BatchCompletionData, operation: Io.Operation) *ev.C
         },
         .net_read => |*o| {
             data.* = .{ .net_read = .{ .op = undefined, .iovecs = undefined } };
-            data.net_read.op = ev.NetRecv.init(
-                stdIoHandleToZio(o.socket_handle),
-                ev.ReadBuf.fromSlices(o.data, &data.net_read.iovecs),
-                .{},
-            );
-            return &data.net_read.op.c;
+            const handle = stdIoHandleToZio(o.socket_handle);
+            const buf = ev.ReadBuf.fromSlices(o.data, &data.net_read.iovecs);
+            if (netReadControl(o.control)) |control| {
+                data.net_read.op = .{ .recvmsg = .init(handle, buf, .{}, null, null, control) };
+                return &data.net_read.op.recvmsg.c;
+            }
+            data.net_read.op = .{ .recv = .init(handle, buf, .{}) };
+            return &data.net_read.op.recv.c;
         },
         .net_write => |*o| {
             data.* = .{ .net_write = .{
@@ -1064,7 +1078,10 @@ fn extractBatchResult(data: *BatchCompletionData, tag: Io.Operation.Tag) Io.Oper
             break :blk .{ null, 1 };
         } },
         .net_read => .{
-            .net_read = if (data.net_read.op.getResult()) |n| .{ .data_len = n } else |err| recvErrToReadErr(err),
+            .net_read = switch (data.net_read.op) {
+                .recv => |*op| if (op.getResult()) |n| .{ .data_len = n } else |err| recvErrToReadErr(err),
+                .recvmsg => |*op| if (op.getResult()) |result| netReadResult(result) else |err| recvErrToReadErr(err),
+            },
         },
         .net_write => .{
             .net_write = data.net_write.op.getResult() catch |err| sendErrToWriteErr(err),
@@ -1945,8 +1962,8 @@ fn unlockStderrImpl(_: ?*anyopaque) void {
     stderr.unlock();
 }
 
-fn processCurrentPathImpl(userdata: ?*anyopaque, buffer: []u8) std.process.CurrentPathError!usize {
-    return os_process.getCurrentPath(scratchAllocator(userdata), buffer) catch |err| switch (err) {
+fn processCurrentPathImpl(_: ?*anyopaque, buffer: []u8) std.process.CurrentPathError!usize {
+    return os_process.getCurrentPath(buffer) catch |err| switch (err) {
         error.NameTooLong => error.NameTooLong,
         error.CurrentDirUnlinked => error.CurrentDirUnlinked,
         error.Canceled => error.Canceled,
@@ -1958,8 +1975,8 @@ fn processCurrentPathImpl(userdata: ?*anyopaque, buffer: []u8) std.process.Curre
     };
 }
 
-fn processSetCurrentDirImpl(userdata: ?*anyopaque, dir: Io.Dir) std.process.SetCurrentDirError!void {
-    return os_process.setCurrentDir(scratchAllocator(userdata), stdIoHandleToZio(dir.handle)) catch |err| switch (err) {
+fn processSetCurrentDirImpl(_: ?*anyopaque, dir: Io.Dir) std.process.SetCurrentDirError!void {
+    return os_process.setCurrentDir(stdIoHandleToZio(dir.handle)) catch |err| switch (err) {
         error.AccessDenied => error.AccessDenied,
         error.NotDir => error.NotDir,
         error.InputOutput => error.FileSystem,
@@ -1970,8 +1987,8 @@ fn processSetCurrentDirImpl(userdata: ?*anyopaque, dir: Io.Dir) std.process.SetC
     };
 }
 
-fn processSetCurrentPathImpl(userdata: ?*anyopaque, path: []const u8) std.process.SetCurrentPathError!void {
-    return os_process.setCurrentPath(scratchAllocator(userdata), path) catch |err| switch (err) {
+fn processSetCurrentPathImpl(_: ?*anyopaque, path: []const u8) std.process.SetCurrentPathError!void {
+    return os_process.setCurrentPath(path) catch |err| switch (err) {
         error.AccessDenied => error.AccessDenied,
         error.SymLinkLoop => error.SymLinkLoop,
         error.NameTooLong => error.NameTooLong,
@@ -1998,7 +2015,26 @@ fn processEnviron() std.process.Environ {
         return .{ .block = .global };
     }
     if (builtin.link_libc) {
-        const slice = std.mem.sliceTo(std.c.environ, null);
+        const environ = if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and
+            builtin.abi == .gnu and builtin.link_mode == .dynamic)
+        env: {
+            // TODO(zig-0.17): Re-evaluate this workaround with each new Zig
+            // version and drop it once Elf2 no longer leaves environ null, or
+            // once the runtime takes the environment from std.process.Init
+            // (#962). Added in #960.
+
+            // environ is normally set; read it as optional, since the copy
+            // relocation described below can leave it null.
+            const Env = @TypeOf(std.c.environ);
+            if (@as(*const ?Env, @ptrCast(&std.c.environ)).*) |environ| break :env environ;
+
+            // Zig 0.17.1's ELF2 can emit R_X86_64_COPY for environ and leave that copy null.
+            // Looking up __environ by name reaches glibc's initialized pointer in that case.
+            const address = std.c.dlsym(null, "__environ") orelse return .empty;
+            const storage: *const ?Env = @ptrCast(@alignCast(address));
+            break :env storage.* orelse return .empty;
+        } else std.c.environ;
+        const slice = std.mem.sliceTo(environ, null);
         return .{ .block = .{ .slice = @ptrCast(slice) } };
     }
     return .empty;
@@ -2089,6 +2125,7 @@ fn sleepImpl(_: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
         return runtime_mod.yield();
     }
     var waiter: Waiter = .init();
+    defer waiter.deinit();
     // Nothing ever signals this waiter, so the timeout firing is the sleep
     // finishing.
     waiter.timedWaitClock(1, .fromStd(timeout), .fromStdTimeout(timeout), .allow_cancel) catch |err| switch (err) {
@@ -2612,23 +2649,45 @@ noinline fn netSendOpImpl(
 fn netReadOpImpl(
     handle: Io.net.Socket.Handle,
     data: [][]u8,
+    control: []u8,
     timeout: time.Timeout,
     clock: time.Clock,
-) (Io.Operation.NetRead.Error || Io.Cancelable || common.Timeoutable)!usize {
-    if (data.len == 0) return 0;
+) (Io.Operation.NetRead.Error || Io.Cancelable || common.Timeoutable)!Io.net.Stream.ReadResult {
+    if (data.len == 0) return .{ .data_len = 0 };
     var iovecs: [max_iovecs_len]os_net.iovec = undefined;
-    var op = ev.NetRecv.init(stdIoHandleToZio(handle), ev.ReadBuf.fromSlices(data, &iovecs), .{});
+    const buf = ev.ReadBuf.fromSlices(data, &iovecs);
+    if (netReadControl(control)) |control_buf| {
+        var op = ev.NetRecvMsg.init(stdIoHandleToZio(handle), buf, .{}, null, null, control_buf);
+        try timedWaitForIoClock(&op.c, timeout, clock);
+        return netReadResult(op.getResult() catch |err| return recvErrToReadErr(err));
+    }
+    var op = ev.NetRecv.init(stdIoHandleToZio(handle), buf, .{});
     try timedWaitForIoClock(&op.c, timeout, clock);
-    return op.getResult() catch |err| return recvErrToReadErr(err);
+    return .{ .data_len = op.getResult() catch |err| return recvErrToReadErr(err) };
+}
+
+/// The control buffer a stream read should receive ancillary data into, or
+/// null when the read carries none. Stream sockets have no control messages on
+/// Windows, so the buffer is ignored there, as in `std.Io.Threaded`.
+fn netReadControl(control: []u8) ?[]u8 {
+    if (builtin.os.tag == .windows) return null;
+    return if (control.len != 0) control else null;
+}
+
+fn netReadResult(result: os_net.RecvMsgResult) Io.net.Stream.ReadResult {
+    return .{
+        .data_len = result.len,
+        .control_len = result.controllen,
+        .control_truncated = decodeIncomingFlags(result.flags).ctrunc,
+    };
 }
 
 fn recvErrToReadErr(err: ev.NetRecv.Error) Io.Operation.NetRead.Error {
     return switch (err) {
         error.ConnectionResetByPeer, error.ConnectionAborted => error.ConnectionResetByPeer,
         // ETIMEDOUT means the connection died (retransmits exhausted), not that a
-        // read deadline elapsed; std.Io.Stream.Reader has no timed-out-connection
-        // variant, so report it as a broken connection rather than a Timeout.
-        error.ConnectionTimedOut => error.ConnectionResetByPeer,
+        // read deadline elapsed.
+        error.ConnectionTimedOut => error.ConnectionTimedOut,
         error.SocketNotConnected, error.SocketShutdown => error.SocketUnconnected,
         error.NetworkDown => error.NetworkDown,
         error.SystemResources => error.SystemResources,
@@ -2920,15 +2979,12 @@ fn netWriteFileImpl(
     }
 
     // The reader's buffer is empty here, so the fallback loop can borrow it.
-    const buffer = file_reader.interface.buffer;
-    if (ev.Backend.capability(.net_send_file) != .yes and buffer.len == 0) return error.Unimplemented;
-
     var op = ev.NetSendFile.init(
         stdIoHandleToZio(handle),
         file_reader.file.handle,
         file_reader.pos,
         @backingInt(limit),
-        .{ buffer, &.{} },
+        .{ file_reader.interface.buffer, &.{} },
     );
     try waitForIo(&op.c);
     const n = op.getResult() catch |err| switch (err) {
@@ -2947,6 +3003,8 @@ fn netWriteFileImpl(
             }
             return error.Unimplemented;
         },
+        // std reads the file into the writer's buffer instead.
+        error.Unimplemented => return error.Unimplemented,
         error.InputOutput, error.IsDir, error.NotOpenForReading => |e| {
             file_reader.err = e;
             return error.ReadFailed;
@@ -3281,6 +3339,34 @@ test "io: debug_io answers process paths without a runtime" {
     try std.testing.expect(cwd_len > 0);
 }
 
+test "io: debug_io reads a file at the offsets a reader seeks to" {
+    // What std's PDB reader does while it symbolizes a trace on Windows
+    // (#958): seek forward past the end of the buffer while part of it is
+    // still unread, then back. It used to land past the target there, by the
+    // unread part of the buffer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var data: [20_000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 7 +% i / 251);
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "seek", .{});
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &data, 0);
+    }
+
+    const file = try tmp.dir.openFile(debug_io, "seek", .{});
+    defer file.close(debug_io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.reader(debug_io, &buf);
+    for ([_]usize{ 4096, 8199, 100, 15_000, 15_010, 12 }) |offset| {
+        try reader.seekTo(offset);
+        var got: [16]u8 = undefined;
+        try reader.interface.readSliceAll(&got);
+        try std.testing.expectEqualSlices(u8, data[offset..][0..16], &got);
+    }
+}
+
 test "io: processCurrentPath agrees with the working directory" {
     if (builtin.os.tag == .netbsd) return error.SkipZigTest; // no realPath to compare against
 
@@ -3367,7 +3453,7 @@ test "io: file isTty is true for a terminal" {
     defer rt.deinit();
     const io = rt.io();
 
-    const tty_handle = os_fs.openat(std.testing.allocator, os_fs.cwd(), "/dev/ptmx", .{ .mode = .read_write }) catch
+    const tty_handle = os_fs.openat(os_fs.cwd(), "/dev/ptmx", .{ .mode = .read_write }) catch
         return error.SkipZigTest;
     var tty_file: Io.File = .{ .handle = tty_handle, .flags = .{ .nonblocking = false } };
     defer tty_file.close(io);
@@ -3511,6 +3597,36 @@ test "io: sleep is cancelable" {
             try io.sleep(.fromMilliseconds(10), .awake);
             future.cancel(io);
             try std.testing.expectError(error.Canceled, observed);
+        }
+    };
+
+    var handle = try rt.spawn(Worker.run, .{rt.io()});
+    try handle.join();
+}
+
+test "io: swapCancelProtection swaps the mode and composes with shields" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const Worker = struct {
+        fn run(io: Io) !void {
+            // Unblocking while not blocked is a no-op.
+            try std.testing.expectEqual(.unblocked, io.swapCancelProtection(.unblocked));
+
+            // Nested blocking reports the real previous mode.
+            try std.testing.expectEqual(.unblocked, io.swapCancelProtection(.blocked));
+            try std.testing.expectEqual(.blocked, io.swapCancelProtection(.blocked));
+
+            _ = getCurrentTask().setCanceled(.user);
+            try io.checkCancel();
+
+            // A counted shield still holds while the mode is unblocked.
+            beginShield();
+            try std.testing.expectEqual(.blocked, io.swapCancelProtection(.unblocked));
+            try io.checkCancel();
+            endShield();
+
+            try std.testing.expectError(error.Canceled, io.checkCancel());
         }
     };
 
@@ -3765,6 +3881,33 @@ test "io: net TCP sendFileAll sends buffered header and file range" {
     try handle.join();
 }
 
+test "io: net TCP sendFileAll sends a file through an unbuffered reader" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Worker = struct {
+        fn run(io: Io, dir: Io.Dir) !void {
+            var data: [40_000]u8 = undefined;
+            for (&data, 0..) |*b, i| b.* = @intCast(i % 251);
+            const file = try dir.createFile(io, "sendfile", .{ .read = true });
+            defer file.close(io);
+            try file.writePositionalAll(io, &data, 0);
+            var file_reader = file.reader(io, &.{});
+
+            const received = try testSendFileOverTcp(io, "HDR", &file_reader, .unlimited);
+            defer std.testing.allocator.free(received);
+            try std.testing.expectEqualStrings("HDR", received[0..3]);
+            try std.testing.expectEqualSlices(u8, &data, received[3..]);
+        }
+    };
+
+    var handle = try rt.spawn(Worker.run, .{ rt.io(), tmp.dir });
+    try handle.join();
+}
+
 test "io: net TCP sendFileAll falls back to reading from a pipe" {
     // Windows pipes are never positional, so they don't reach the `Unseekable` path.
     if (builtin.os.tag == .windows) return error.SkipZigTest;
@@ -3867,6 +4010,120 @@ test "io: net receive on a Unix datagram socket" {
     var buf: [16]u8 = undefined;
     const message = try socket.receive(io, &buf);
     try std.testing.expectEqualStrings("hello", message.data);
+}
+
+/// Sends one byte over a Unix stream socket with `fd` attached as an
+/// `SCM_RIGHTS` control message.
+fn testSendFd(sock: os_net.fd_t, fd: os_net.fd_t) !void {
+    const cmsghdr = std.posix.system.cmsghdr;
+    const data_offset = os_net.cmsg_data_offset;
+    var control: [std.mem.alignForward(usize, data_offset + @sizeOf(os_net.fd_t), os_net.cmsg_align)]u8 align(@alignOf(cmsghdr)) = @splat(0);
+    std.mem.bytesAsValue(cmsghdr, control[0..@sizeOf(cmsghdr)]).* = .{
+        .len = @intCast(data_offset + @sizeOf(os_net.fd_t)),
+        .level = os_net.SOL.SOCKET,
+        .type = std.posix.system.SCM.RIGHTS,
+    };
+    @memcpy(control[data_offset..][0..@sizeOf(os_net.fd_t)], std.mem.asBytes(&fd));
+    const iov = os_net.iovecConstFromSlice("x");
+    _ = try os_net.sendmsg(sock, (&iov)[0..1], .{}, null, 0, &control);
+}
+
+test "io: net Stream.readWithControl receives a file descriptor" {
+    if (!zio_net.has_unix_sockets or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    const fds = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer for (fds) |fd| os_net.close(fd);
+    try testSendFd(fds[0], fds[0]);
+
+    const stream: Io.net.Stream = .{ .socket = .{ .handle = fds[1], .address = .{ .ip4 = .loopback(0) } } };
+    var buf: [8]u8 = undefined;
+    var data: [1][]u8 = .{&buf};
+    var control: [64]u8 align(Io.net.cmsg_align) = undefined;
+    const result = try stream.readWithControl(io, &data, &control);
+    try std.testing.expectEqual(1, result.data_len);
+    try std.testing.expectEqual(false, result.control_truncated);
+
+    var it: Io.net.cmsg.Iterator = .{ .control = control[0..result.control_len] };
+    const message = it.next().?;
+    try std.testing.expectEqual(std.posix.system.SCM.RIGHTS, message.header.type);
+    os_net.close(std.mem.bytesToValue(os_net.fd_t, message.data[0..@sizeOf(os_net.fd_t)]));
+    try std.testing.expectEqual(null, it.next());
+}
+
+test "io: net Stream.readWithControl reports truncated control data" {
+    if (!zio_net.has_unix_sockets or builtin.os.tag == .windows) return error.SkipZigTest;
+    // OpenBSD fails the whole read with EMSGSIZE when the control buffer
+    // cannot hold the passed descriptors, so there is no truncated result.
+    if (builtin.os.tag == .openbsd) return error.SkipZigTest;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    const fds = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer for (fds) |fd| os_net.close(fd);
+    try testSendFd(fds[0], fds[0]);
+
+    const stream: Io.net.Stream = .{ .socket = .{ .handle = fds[1], .address = .{ .ip4 = .loopback(0) } } };
+    var buf: [8]u8 = undefined;
+    var data: [1][]u8 = .{&buf};
+    var control: [1]u8 = undefined;
+    const result = try stream.readWithControl(io, &data, &control);
+    try std.testing.expectEqual(1, result.data_len);
+    try std.testing.expect(result.control_len <= control.len);
+    try std.testing.expectEqual(true, result.control_truncated);
+}
+
+test "io: batch net_read receives control data" {
+    if (!zio_net.has_unix_sockets or builtin.os.tag == .windows) return error.SkipZigTest;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    // Two operations, so the batch submits them to the event loop.
+    var pairs: [2][2]os_net.fd_t = undefined;
+    pairs[0] = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer for (pairs[0]) |fd| os_net.close(fd);
+    pairs[1] = try os_net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer for (pairs[1]) |fd| os_net.close(fd);
+
+    var storage: [2]Io.Operation.Storage = undefined;
+    var batch: Io.Batch = .init(&storage);
+    defer batch.cancel(io);
+
+    var bufs: [2][8]u8 = undefined;
+    var data: [2][1][]u8 = .{ .{&bufs[0]}, .{&bufs[1]} };
+    var controls: [2][64]u8 align(Io.net.cmsg_align) = undefined;
+    for (pairs, &data, &controls) |pair, *d, *control| {
+        _ = batch.add(.{ .net_read = .{
+            .socket_handle = pair[1],
+            .data = d,
+            .control = control,
+        } });
+        try testSendFd(pair[0], pair[0]);
+    }
+
+    var received: usize = 0;
+    while (received < pairs.len) {
+        try batch.awaitConcurrent(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } });
+        while (batch.next()) |completion| {
+            const result = try completion.result.net_read;
+            try std.testing.expectEqual(1, result.data_len);
+            try std.testing.expectEqual(false, result.control_truncated);
+
+            const control: []align(Io.net.cmsg_align) u8 = &controls[completion.index];
+            var it: Io.net.cmsg.Iterator = .{ .control = control[0..result.control_len] };
+            const message = it.next().?;
+            try std.testing.expectEqual(std.posix.system.SCM.RIGHTS, message.header.type);
+            os_net.close(std.mem.bytesToValue(os_net.fd_t, message.data[0..@sizeOf(os_net.fd_t)]));
+            received += 1;
+        }
+    }
 }
 
 test "io: net Unix connect to a path with no listener is refused" {
@@ -5039,6 +5296,8 @@ test "io: dir realPath and realPathFile" {
 }
 
 test "io: file realPath" {
+    // F_KINFO returns an empty path when the name is not in the namecache.
+    if (builtin.os.tag == .freebsd) return error.SkipZigTest;
     var t = try TestDirFixture.init();
     defer t.deinit();
     const io = t.rt.io();
@@ -5882,6 +6141,75 @@ test "io: batch cancel does not report canceled operations" {
         // slots must be available to `addAt` again
         batch.cancel(io);
         try std.testing.expect(batch.next() == null);
+    }
+}
+
+test "io: batch awaitConcurrent canceled while an operation completes keeps its result" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+    const io = rt.io();
+
+    var sock1 = try Io.net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram });
+    defer sock1.close(io);
+    var sock2 = try Io.net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram });
+    defer sock2.close(io);
+    var sender = try Io.net.IpAddress.bind(&.{ .ip4 = .loopback(0) }, io, .{ .mode = .dgram });
+    defer sender.close(io);
+
+    // Already waiting, so the receive can complete as soon as it is submitted.
+    try sender.send(io, &sock1.address, "hello");
+
+    const Outcome = struct {
+        result: Io.Batch.AwaitConcurrentError!void = error.ConcurrencyUnavailable,
+        completed: ?u32 = null,
+        // What the next cancellation point reports after the await returned.
+        after: ?anyerror = null,
+    };
+
+    const Receiver = struct {
+        fn run(receiver_io: Io, s1: Io.net.Socket.Handle, s2: Io.net.Socket.Handle, out: *Outcome) void {
+            var storage: [2]Io.Operation.Storage = undefined;
+            var batch: Io.Batch = .init(&storage);
+            defer batch.cancel(receiver_io);
+
+            var msg1: Io.net.IncomingMessage = .init;
+            var buf1: [16]u8 = undefined;
+            _ = batch.add(.{ .net_receive = .{ .socket_handle = s1, .message_buffer = (&msg1)[0..1], .data_buffer = &buf1, .flags = .{} } });
+            var msg2: Io.net.IncomingMessage = .init;
+            var buf2: [16]u8 = undefined;
+            _ = batch.add(.{ .net_receive = .{ .socket_handle = s2, .message_buffer = (&msg2)[0..1], .data_buffer = &buf2, .flags = .{} } });
+
+            // The wait sees the cancel before the receive's result is handed
+            // back, so the result shows up while the batch is being canceled.
+            var self_handle = runtime_mod.CancelHandle.current();
+            self_handle.requestCancel();
+            self_handle.deinit();
+
+            out.result = batch.awaitConcurrent(receiver_io, .none);
+            if (batch.next()) |completion| out.completed = completion.index;
+            // Only a normal return leaves the cancel for later; an
+            // error.Canceled return already delivered it.
+            if (out.result) |_| {
+                receiver_io.checkCancel() catch |err| {
+                    out.after = err;
+                };
+            } else |_| {}
+        }
+    };
+
+    var outcome: Outcome = .{};
+    var receiver = try rt.spawn(Receiver.run, .{ io, sock1.handle, sock2.handle, &outcome });
+    receiver.join();
+
+    // Either the cancel stopped both receives, or the datagram is reported
+    // and the cancel is left for the next cancellation point. A Canceled
+    // await never leaves a result behind.
+    if (outcome.result) |_| {
+        try std.testing.expectEqual(0, outcome.completed.?);
+        try std.testing.expectEqual(error.Canceled, outcome.after.?);
+    } else |err| {
+        try std.testing.expectEqual(error.Canceled, err);
+        try std.testing.expectEqual(null, outcome.completed);
     }
 }
 

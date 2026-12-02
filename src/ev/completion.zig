@@ -291,6 +291,18 @@ pub const Completion = struct {
     flags: Flags = .{},
 
     userdata: ?*anyopaque = null,
+    /// Called on the loop's thread once the operation has finished. The
+    /// completion is already dead when it runs, and for a completion with
+    /// neither `rearm` nor a group or queue owner the loop does not touch it
+    /// after the callback returns. The callback may therefore free it, or
+    /// reuse its memory for the next operation, of the same or another type,
+    /// and `add` it again. With `rearm` the loop re-adds it afterwards, so it
+    /// must stay alive; with an owner, the owner is notified afterwards, so
+    /// it must stay alive until then.
+    ///
+    /// When the loop has `do_not_call_callbacks`, a completion without
+    /// `rearm` or an owner is handed out through `Loop.nextDispatched`
+    /// instead, and the same applies to whoever takes it from there.
     callback: ?*const CallbackFn = null,
 
     /// Loop this completion was submitted to. Monotonic accesses; visibility
@@ -654,30 +666,69 @@ pub const Timer = struct {
 pub const Async = struct {
     c: Completion,
     result_private_do_not_touch: void = {},
-    pending: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    pending: std.atomic.Value(Pending) = .init(.{ .disarmed = true }),
 
     pub const Error = Cancelable;
 
+    pub const Pending = packed struct(u8) {
+        /// Set by `notify`, cleared by the loop when it completes the handle.
+        /// A notification that arrives while the handle is disarmed stays
+        /// latched, and the next `add` completes the handle at once.
+        notified: bool = false,
+        /// Held by the `notify` that set `notified` on an armed handle, until
+        /// it is done touching the loop, waker syscall included. The loop does
+        /// not complete or disarm the handle while it is set: that is what
+        /// would allow its owner to stop and deinit the loop, or free the
+        /// handle. Implies `notified` and not `disarmed`.
+        busy: bool = false,
+        /// Not in a loop's async list: before the first `add`, and from when
+        /// the loop completes, cancels, or is deinitialized under the handle
+        /// until the next `add`. `notify` then only latches `notified`, and
+        /// never touches the loop.
+        disarmed: bool = true,
+        _reserved: u5 = 0,
+
+        /// `fetchAnd` mask clearing `busy`.
+        pub const clear_busy: Pending = @bitCast(~@as(u8, @bitCast(Pending{ .busy = true, .disarmed = false })));
+    };
+
+    /// Construct with this or the field defaults; zeroed memory is an armed
+    /// handle without a loop.
     pub fn init() Async {
         return .{
             .c = .init(.async),
         };
     }
 
-    /// Notify the loop to wake up and complete this async handle (thread-safe)
+    /// Notify the loop to wake up and complete this async handle. Safe to
+    /// call from any thread, and from a signal handler, at any time while the
+    /// `Async` itself is alive: concurrently with the loop completing the
+    /// handle, with it being canceled, stopped, deinitialized, or re-added.
     pub fn notify(self: *Async) void {
-        // Pairs with the `pending` swap in Loop.add: both are acq_rel RMWs on
-        // the same variable, so they order against each other. If add's swap
-        // came first, the acquire here makes its setLoop visible and we wake
-        // the loop; if ours came first, add sees `pending` set and completes
-        // the handle itself. Reading a null loop therefore proves add will
-        // handle it.
-        const was_pending = self.pending.swap(1, .acq_rel);
-        if (was_pending == 0) {
-            if (self.c.getLoop()) |loop| {
-                loop.wakeAsync();
+        // Always an RMW, even when already notified: pairs with the RMWs the
+        // loop takes the notification and arms the handle with, so either the
+        // loop sees `notified`, or this sees the handle armed and, through the
+        // acquire, the loop `add` published with `setLoop`.
+        var old = self.pending.load(.monotonic);
+        while (true) {
+            // Only the notify that moves an armed handle to notified wakes
+            // the loop and owns `busy`; any other sees `busy` as someone
+            // else's.
+            const waker = !old.notified and !old.disarmed;
+            var new = old;
+            if (!old.notified) {
+                new.notified = true;
+                new.busy = waker;
             }
+            old = self.pending.cmpxchgWeak(old, new, .acq_rel, .monotonic) orelse {
+                if (!waker) return;
+                break;
+            };
         }
+        // We moved an armed handle to notified: wake its loop.
+        self.c.getLoop().?.wakeAsync();
+        // Release: a loop that reads `busy` clear sees this notify done with it.
+        _ = self.pending.fetchAnd(Pending.clear_busy, .release);
     }
 
     pub fn getResult(self: *const Async) Error!void {
@@ -973,6 +1024,10 @@ pub const NetSend = struct {
 /// the `Fallback` state below: read a chunk from the file into `buf`, send it to
 /// the socket, repeat until EOF or `remaining` is exhausted. Socket short-writes
 /// drain the remaining buffer before the next read.
+///
+/// An error or cancel that ends the op after some bytes were sent finishes it
+/// with that count instead, since those bytes can't be taken back; a caller
+/// that tries again from there gets the error, with nothing sent.
 pub const NetSendFile = struct {
     c: Completion,
     result_private_do_not_touch: usize = undefined,
@@ -987,9 +1042,10 @@ pub const NetSendFile = struct {
     remaining: usize,
     /// Up to two scratch buffers borrowed from the caller for the generic
     /// fallback loop. If both are non-empty the loop double-buffers (read into
-    /// one while sending the other); if only `bufs[0]` is non-empty it runs a
-    /// serial read-then-send loop. The two buffers may differ in size (e.g. the
-    /// writer's buffer and the reader's buffer). Unused by native backends.
+    /// one while sending the other); if only one is non-empty it runs a serial
+    /// read-then-send loop. The two buffers may differ in size (e.g. the
+    /// writer's buffer and the reader's buffer). Unused by native backends, so
+    /// both can be empty.
     bufs: [2][]u8,
 
     internal: BackendOpData(.net_send_file, "NetSendFileData") = .{},
@@ -1028,12 +1084,16 @@ pub const NetSendFile = struct {
         send_iov: [1]os.iovec_const = undefined,
     };
 
-    pub const Error = (net.SendError || fs.FileReadError) || Cancelable;
+    pub const Error = (net.SendError || fs.FileReadError) || Cancelable || error{
+        /// The backend cannot send the file with the buffers given, which
+        /// depends on the backend; both empty is enough on some. Nothing was
+        /// sent, and the caller can copy the file itself.
+        Unimplemented,
+    };
 
     /// `bufs` are borrowed for the generic fallback loop and must outlive the
     /// operation. Provide two non-empty buffers for double-buffering, or one
-    /// (with `bufs[1]` empty) for a serial loop. `bufs[0]` must be non-empty.
-    /// Native backends ignore `bufs`.
+    /// for a serial loop. Native backends ignore `bufs`, so both can be empty.
     pub fn init(handle: Backend.NetHandle, file: fs.fd_t, offset: u64, limit: usize, bufs: [2][]u8) NetSendFile {
         return .{
             .c = .init(.net_send_file),
@@ -1396,7 +1456,6 @@ pub const FileOpenResult = struct {
 /// layout knowledge.
 pub const DelegatedWork = struct {
     work: Work = undefined,
-    allocator: std.mem.Allocator = undefined,
     linked_context: Loop.LinkedWorkContext = undefined,
     /// Bound by the worker (`enter`/`exit`) around the syscall; signaled on
     /// cancel. See `os.syscall_cancel`. The cancel-resend linkage now lives on

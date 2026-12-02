@@ -19,6 +19,7 @@ const unregisterGroupTask = @import("group.zig").unregisterGroupTask;
 const os = @import("os/root.zig");
 const Timestamp = @import("time.zig").Timestamp;
 const zio_options = @import("options.zig").options;
+const compat = @import("compat.zig");
 
 pub const Closure = struct {
     start: Start,
@@ -144,7 +145,7 @@ pub const Closure = struct {
 // Byte 0: user_canceled flag + delivered counter
 // Byte 1: auto_canceled counter
 // Byte 2: pending_errors counter
-// Byte 3: shield_count counter
+// Byte 3: shield (nesting count + std.Io cancel protection flag)
 pub const CanceledStatus = packed struct(u32) {
     user_canceled: bool = false,
     /// Net count of error.Canceled delivered to the task, wrapping: `checkCancel`
@@ -156,7 +157,22 @@ pub const CanceledStatus = packed struct(u32) {
     delivered: u7 = 0,
     auto_canceled: u8 = 0,
     pending_errors: u8 = 0,
-    shield_count: u8 = 0,
+    shield: Shield = .{},
+
+    /// Cancellation points report nothing while any shield is active, whether
+    /// it is a counted `beginShield` or the `std.Io` cancel protection flag.
+    /// Both live in one byte, so a single compare covers them.
+    pub const Shield = packed struct(u8) {
+        /// Nesting depth of `beginShield`/`endShield`.
+        count: u7 = 0,
+        /// `std.Io.CancelProtection`, which is a mode and not a count:
+        /// `swapCancelProtection` sets it and returns the previous mode.
+        protected: bool = false,
+
+        pub fn active(self: Shield) bool {
+            return @as(u8, @bitCast(self)) != 0;
+        }
+    };
 };
 
 // Kind of cancellation
@@ -190,7 +206,7 @@ pub const AnyTask = struct {
     coro: Coroutine,
     state: std.atomic.Value(State),
 
-    // Cancellation status - tracks user cancel, timeout, pending errors, and shield count
+    // Cancellation status - tracks user cancel, timeout, pending errors, shield count, and std.Io cancel protection
     canceled_status: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
     // Closure for the task
@@ -201,6 +217,11 @@ pub const AnyTask = struct {
     /// Head of this task's intrusive task-local binding chain (see `TaskLocal`).
     /// Only ever accessed by the task itself, so it needs no synchronization.
     tls_head: ?*TaskLocalNode = null,
+
+    /// Which kinds of direct wait the task has open (see `Waiter`). Only kept
+    /// in safe builds, to check the nesting rules, and only accessed by the
+    /// task itself.
+    open_waits: if (compat.is_safe) OpenWaits else void = if (compat.is_safe) .{} else {},
 
     /// See `Options.debug_cancel`. Only accessed by the task itself.
     cancel_debug: if (zio_options.debug_cancel) CancelDebug else void = if (zio_options.debug_cancel) .{} else {},
@@ -224,23 +245,77 @@ pub const AnyTask = struct {
         if (zio_options.debug_cancel) self.cancel_debug.exempt -= 1;
     }
 
-    /// Task state and park token, packed into a single byte for atomic operations.
+    /// Task state, park token and the wake-ups of the task's waits, in one
+    /// word so that a wake-up and the wake are a single atomic step (see
+    /// `Executor.scheduleTask`). 32 bits, because not every target has a
+    /// 64-bit compare-and-swap.
     ///
     /// The `awaken` bit implements a NetBSD-style park token:
     /// - Set by wakers when the task is in `.ready` state (not yet parked)
     /// - Consumed by `processCleanup.park` to reschedule the task instead of
     ///   transitioning it to `.waiting` when the task was pre-woken
-    pub const State = packed struct(u8) {
+    ///
+    /// The wake-up fields belong to the task's direct waits (`Waiter`). A
+    /// wait notes the field when it starts and compares against that, so the
+    /// fields are never reset and the waiting task only ever reads them:
+    /// - `done` flips on the wake-up of an ordinary wait, which gets exactly
+    ///   one;
+    /// - `lock` flips on the wake-up of a `zio.Mutex` lock wait, which can be
+    ///   open inside an ordinary wait or a select;
+    /// - `timer` flips when an ordinary wait's timeout fires;
+    /// - `select` counts the wake-ups of a select, which can get several and
+    ///   must outwait all of them. It wraps; a select receives far fewer than
+    ///   its range (see `max_arms` in select.zig).
+    pub const State = packed struct(u32) {
         tag: Tag = .new,
         awaken: bool = false,
-        _: u4 = 0,
+        done: bool = false,
+        lock: bool = false,
+        timer: bool = false,
+        select: u16 = 0,
+        _: u10 = 0,
 
-        pub const Tag = enum(u3) {
+        pub const Tag = enum(u2) {
             new = 0,
             ready = 1,
             waiting = 2,
             finished = 3,
         };
+    };
+
+    /// What a wake changes in the state word besides making the task ready.
+    pub const WakeKind = enum {
+        /// A plain wake. The caller must own a reference to the task.
+        none,
+        /// The first queuing of a new task, by the code spawning it.
+        start,
+        /// The wake-up of the task's ordinary wait.
+        done,
+        /// The wake-up of the task's mutex lock wait.
+        lock,
+        /// The timeout of the task's ordinary wait fired.
+        timer,
+        /// A wake-up of the task's select.
+        select,
+
+        pub fn apply(comptime kind: WakeKind, state: State) State {
+            var new = state;
+            switch (kind) {
+                .none, .start => {},
+                .done => new.done = !new.done,
+                .lock => new.lock = !new.lock,
+                .timer => new.timer = !new.timer,
+                .select => new.select +%= 1,
+            }
+            return new;
+        }
+    };
+
+    pub const OpenWaits = packed struct(u8) {
+        ordinary: bool = false,
+        lock: bool = false,
+        select: bool = false,
+        _: u5 = 0,
     };
 
     pub inline fn fromAwaitable(awaitable: *Awaitable) *AnyTask {
@@ -299,6 +374,18 @@ pub const AnyTask = struct {
         return self.yieldFrom(getCurrentExecutor(), mode, cancel_mode);
     }
 
+    /// Spend a quantum of the time slice, and yield only once the slice is
+    /// used up. Within the slice this returns without looking at the queues.
+    pub fn maybeYield(self: *AnyTask, comptime cancel_mode: Executor.YieldCancelMode) if (cancel_mode == .allow_cancel) Cancelable!void else void {
+        // Cancellation is observed even on the fast path, so a CPU-bound loop
+        // that only calls maybeYield() reacts to cancel promptly, like yield().
+        // Must not touch `state` on the error return (see `yieldFrom`).
+        if (cancel_mode == .allow_cancel) try self.checkCancel();
+        const executor = getCurrentExecutor();
+        executor.spendQuantum();
+        if (!executor.tickBudgetLeft()) return self.yieldFrom(executor, .reschedule, cancel_mode);
+    }
+
     /// Yield using the executor already resolved by the caller. `executor` is
     /// valid only until the context switch; the resume path still reloads TLS
     /// because the task may have migrated to another executor thread.
@@ -314,10 +401,7 @@ pub const AnyTask = struct {
         // only costs one spurious reschedule at the next park.
         if (cancel_mode == .allow_cancel) {
             try self.checkCancel();
-            if (zio_options.debug_cancel and mode == .park and self.reportSwallowedCancel()) {
-                // Printing can suspend, and the task may have migrated.
-                executor = getCurrentExecutor();
-            }
+            if (zio_options.debug_cancel and mode == .park) self.reportSwallowedCancel();
         }
 
         // Set up deferred cleanup — state transition happens after context is saved
@@ -329,6 +413,10 @@ pub const AnyTask = struct {
         if (self == &executor.main_task) {
             // Main task enters the run loop instead of context switching
             executor.run(.until_ready) catch |err| {
+                // The main task is in the middle of a wait here, so logging
+                // must not open another one.
+                runtime.beginNoSuspend();
+                defer runtime.endNoSuspend();
                 std.log.err("Event loop error during yield: {}", .{err});
             };
         } else {
@@ -353,7 +441,7 @@ pub const AnyTask = struct {
         var current = self.canceled_status.load(.acquire);
         while (true) {
             var status: CanceledStatus = @bitCast(current);
-            status.shield_count += 1;
+            status.shield.count += 1;
             const new: u32 = @bitCast(status);
             if (self.canceled_status.cmpxchgWeak(current, new, .acq_rel, .acquire)) |prev| {
                 current = prev;
@@ -368,14 +456,33 @@ pub const AnyTask = struct {
         var current = self.canceled_status.load(.acquire);
         while (true) {
             var status: CanceledStatus = @bitCast(current);
-            std.debug.assert(status.shield_count > 0);
-            status.shield_count -= 1;
+            std.debug.assert(status.shield.count > 0);
+            status.shield.count -= 1;
             const new: u32 = @bitCast(status);
             if (self.canceled_status.cmpxchgWeak(current, new, .acq_rel, .acquire)) |prev| {
                 current = prev;
                 continue;
             }
             break;
+        }
+    }
+
+    /// Set the `std.Io` cancel protection mode and return the previous one.
+    /// The mode is independent of `beginShield` nesting: unblocking it does
+    /// not lift a counted shield.
+    pub fn swapCancelProtection(self: *AnyTask, new_mode: std.Io.CancelProtection) std.Io.CancelProtection {
+        var current = self.canceled_status.load(.acquire);
+        while (true) {
+            var status: CanceledStatus = @bitCast(current);
+            const old_mode: std.Io.CancelProtection = if (status.shield.protected) .blocked else .unblocked;
+            if (old_mode == new_mode) return old_mode;
+            status.shield.protected = new_mode == .blocked;
+            const new: u32 = @bitCast(status);
+            if (self.canceled_status.cmpxchgWeak(current, new, .acq_rel, .acquire)) |prev| {
+                current = prev;
+                continue;
+            }
+            return old_mode;
         }
     }
 
@@ -506,7 +613,7 @@ pub const AnyTask = struct {
             var status: CanceledStatus = @bitCast(current);
 
             // If shielded, nothing to consume
-            if (status.shield_count > 0) return;
+            if (status.shield.active()) return;
 
             // If no pending errors, nothing to consume
             if (status.pending_errors == 0) return;
@@ -531,21 +638,25 @@ pub const AnyTask = struct {
     /// The task is about to park on a cancelable wait. If a cancellation was
     /// delivered earlier and is neither pending again nor shielded, whoever
     /// received the error.Canceled did not propagate it and the wait can block
-    /// forever. Reports the first occurrence per task; returns whether it did.
-    fn reportSwallowedCancel(self: *AnyTask) bool {
+    /// forever. Reports the first occurrence per task.
+    fn reportSwallowedCancel(self: *AnyTask) void {
         const d = &self.cancel_debug;
-        if (d.reported or d.exempt > 0) return false;
-        const trace = d.trace orelse return false;
+        if (d.reported or d.exempt > 0) return;
+        const trace = d.trace orelse return;
         const status: CanceledStatus = @bitCast(self.canceled_status.load(.acquire));
-        if (status.pending_errors > 0 or status.shield_count > 0) return false;
+        if (status.pending_errors > 0 or status.shield.active()) return;
         d.reported = true;
+
+        // The task is in the middle of a wait, so printing must not open
+        // another one: inside the region it blocks the thread instead.
+        runtime.beginNoSuspend();
+        defer runtime.endNoSuspend();
 
         std.debug.print("zio: task {*} parks on a cancelable wait after error.Canceled was delivered and not propagated\n", .{self});
         std.debug.print("error.Canceled was delivered at:\n", .{});
         std.debug.dumpStackTrace(&trace);
         std.debug.print("the task is now parking at:\n", .{});
         std.debug.dumpCurrentStackTrace(.{ .first_address = @returnAddress() });
-        return true;
     }
 
     /// Like `cancel`, but a no-op once a user cancellation was requested, so any
@@ -574,9 +685,10 @@ pub const AnyTask = struct {
         }
     }
 
-    /// Wake this task (mark it as ready and schedule for execution).
+    /// Wake this task (mark it as ready and schedule for execution). The
+    /// caller must own a reference to the task.
     pub fn wake(self: *AnyTask) void {
-        Executor.scheduleTask(self);
+        Executor.scheduleTask(self, .none);
     }
 
     /// Return the coroutine's stack to the pool and retire its TSan fiber.
@@ -589,7 +701,7 @@ pub const AnyTask = struct {
     /// `allocation_len` marking the resources as already released.
     pub fn releaseCoro(self: *AnyTask, rt: *Runtime) void {
         if (self.coro.context.stack_info.allocation_len == 0) return;
-        rt.stack_pool.release(self.coro.context.stack_info);
+        rt.releaseStack(self.coro.context.stack_info);
         self.coro.context.stack_info.allocation_len = 0;
         self.coro.deinit();
     }
@@ -662,7 +774,7 @@ pub const AnyTask = struct {
 
         // Acquire stack from pool and initialize context. Nothing below can
         // fail, so the acquired stack needs no errdefer release here.
-        self.coro.context.stack_info = try executor.runtime.stack_pool.acquire();
+        self.coro.context.stack_info = try executor.runtime.acquireStack();
 
         // Copy context data into the allocation
         const context_dest = self.closure.getContextSlice(AnyTask, self);
@@ -812,7 +924,7 @@ pub fn registerTask(rt: *Runtime, task: *AnyTask) error{RuntimeShutdown}!void {
         return error.RuntimeShutdown;
     }
 
-    Executor.scheduleTask(task);
+    Executor.scheduleTask(task, .start);
 
     if (runtime.getCurrentExecutorOrNull()) |current_executor| {
         if (current_executor.runtime == rt) {
@@ -1143,4 +1255,28 @@ test "TaskLocal: unbound key reads back null" {
     var h = try rt.spawn(S.run, .{});
     defer h.cancel();
     try h.join();
+}
+
+test "registerTask: a cancel before the task is queued leaves the queuing to the spawner" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const S = struct {
+        fn start(_: *const anyopaque, _: *anyopaque) void {}
+    };
+
+    // What `spawnTask` does up to queuing the task: create it and take the
+    // reference the handle below owns.
+    const task = try AnyTask.create(try getPlacementExecutor(rt, .auto), 0, .@"1", &.{}, .@"1", .{ .regular = &S.start });
+    task.awaitable.ref_count.incr();
+    var handle: runtime.JoinHandle(void) = .{ .awaitable = &task.awaitable, .result = undefined };
+
+    // A cancel landing here, as a concurrent `Group.cancel` can, must not
+    // queue the task: it could then run, finish and be freed while the
+    // spawner still has to queue it.
+    task.cancel();
+    try std.testing.expectEqual(.new, task.state.load(.acquire).tag);
+
+    try registerTask(rt, task);
+    handle.join();
 }

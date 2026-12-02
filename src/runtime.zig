@@ -12,6 +12,7 @@ const migrates = zio_options.scheduling.migrates();
 const ev = @import("ev/root.zig");
 const os = @import("os/root.zig");
 const cgroup = @import("cgroup.zig");
+const SignalHook = @import("signal.zig").ExecutorHook;
 
 const meta = @import("meta.zig");
 const compat = @import("compat.zig");
@@ -24,6 +25,8 @@ const Timestamp = time.Timestamp;
 const Coroutine = @import("coro/coroutines.zig").Coroutine;
 const Context = @import("coro/coroutines.zig").Context;
 const StackPool = @import("coro/stack_pool.zig").StackPool;
+const StackCache = @import("coro/stack_pool.zig").StackCache;
+const StackInfo = @import("coro/stack.zig").StackInfo;
 const StackPoolConfig = @import("coro/stack_pool.zig").Config;
 const setupStackGrowth = @import("coro/stack.zig").setupStackGrowth;
 const cleanupStackGrowth = @import("coro/stack.zig").cleanupStackGrowth;
@@ -196,7 +199,7 @@ pub fn JoinHandle(comptime T: type) type {
             const awaitable = self.awaitable orelse return self.result;
 
             // Wait for completion
-            _ = select.waitUntilComplete(awaitable);
+            select.waitUntilComplete(awaitable);
 
             // Get result and release awaitable
             self.finishAwaitable(awaitable);
@@ -272,7 +275,7 @@ pub fn JoinHandle(comptime T: type) type {
             awaitable.cancel();
 
             // Wait for completion
-            _ = select.waitUntilComplete(awaitable);
+            select.waitUntilComplete(awaitable);
 
             // Get result and release awaitable
             self.finishAwaitable(awaitable);
@@ -372,7 +375,7 @@ pub const CancelHandle = struct {
         if (awaitable.hasResult()) return;
         if (getCurrentTaskOrNull()) |task| std.debug.assert(&task.awaitable != awaitable);
         awaitable.cancel();
-        _ = select.waitUntilComplete(awaitable);
+        select.waitUntilComplete(awaitable);
     }
 };
 
@@ -496,11 +499,6 @@ pub const SchedulerMetrics = struct {
     /// rescue baton / tasks taken from an executor stuck in one task.
     baton_parks: u64 = 0,
     rescues: u64 = 0,
-    /// Dispatched-queue drains that woke at least one task / tasks woken.
-    drain_batches: u64 = 0,
-    drain_woken: u64 = 0,
-    /// Sleepers woken by batched wake decisions.
-    batch_wake_claims: u64 = 0,
     pub fn add(self: *SchedulerMetrics, other: SchedulerMetrics) void {
         inline for (compat.fieldNames(SchedulerMetrics)) |name| {
             @field(self, name) += @field(other, name);
@@ -593,11 +591,6 @@ pub const Executor = struct {
     // Scheduler event counters; written only by this executor's thread.
     metrics: MetricsStorage = metrics_storage_init,
 
-    // True while drainDispatched signals a batch of task wakes:
-    // scheduleTaskLocal skips the per-push announce, the drain announces
-    // once at the end.
-    draining_wakes: bool = false,
-
     stealing: Stealing = .{},
 
     // Deferred cleanup for the task that just yielded away from this executor.
@@ -617,9 +610,19 @@ pub const Executor = struct {
     // When notified, it calls loop.stop() to exit the event loop.
     shutdown: ev.Async = ev.Async.init(),
 
+    // Through this the OS signal handler gets this executor to wake the tasks
+    // waiting on a `Signal` (see signal.zig). Attached for the executor's
+    // whole life.
+    signal_hook: SignalHook = .{},
+
     // Periodic timer driving the stack pool's watermark shrink pass. The
     // pool rate-limits itself, so every executor may carry this timer.
     stack_pool_shrink_timer: ev.Timer = ev.Timer.init(.{ .duration = .fromSeconds(60) }),
+
+    // This executor's private cache of free coroutine stacks, in front of the
+    // runtime's stack pool. Touched only by this executor's thread; see
+    // Runtime.acquireStack.
+    stack_cache: StackCache = .{},
 
     // The task currently executing on this executor, or null when we are running
     // scheduler code (the run loop, a context switch, a completion callback) rather
@@ -710,15 +713,19 @@ pub const Executor = struct {
             self.loop.add(&self.stack_pool_shrink_timer.c);
         }
 
+        self.signal_hook.attach(&self.loop);
+
         self.main_task.coro.setCurrent();
         setCurrentExecutor(self);
         self.current_task = &self.main_task;
     }
 
     pub fn deinit(self: *Executor) void {
+        self.signal_hook.detach();
         setCurrentExecutor(null);
         Coroutine.clearCurrent();
 
+        self.stack_cache.flush(&self.runtime.stack_pool);
         self.loop.deinit();
 
         cleanupStackGrowth();
@@ -731,6 +738,9 @@ pub const Executor = struct {
     fn stackPoolShrinkCallback(loop: *ev.Loop, c: *ev.Completion) void {
         const timer = c.cast(ev.Timer);
         const self: *Executor = @alignCast(@fieldParentPtr("stack_pool_shrink_timer", timer));
+        // Cached stacks count as in use; return them first so the shrink
+        // pass sees this executor's idle capacity as free.
+        self.stack_cache.flush(&self.runtime.stack_pool);
         self.runtime.stack_pool.shrink(loop.now());
     }
 
@@ -799,7 +809,7 @@ pub const Executor = struct {
     const baton_tick: Duration = .fromMilliseconds(10);
 
     /// True while the current tick may keep spending quanta without polling.
-    inline fn tickBudgetLeft(self: *const Executor) bool {
+    pub inline fn tickBudgetLeft(self: *const Executor) bool {
         return self.tick_task_count < self.tick_task_budget and !self.tick_expired;
     }
 
@@ -807,30 +817,13 @@ pub const Executor = struct {
     /// clock is read to catch budget mispredictions: if the batch has already
     /// overrun tick_target_ns, the tick is expired so every budget check fails
     /// until the next poll resets it.
-    fn spendQuantum(self: *Executor) void {
+    pub fn spendQuantum(self: *Executor) void {
         self.tick_task_count += 1;
         self.tick_checkpoint_countdown -= 1;
         if (self.tick_checkpoint_countdown == 0) {
             self.tick_checkpoint_countdown = checkpoint_interval;
             const elapsed = Timestamp.now(.monotonic).toNanoseconds() -| self.tick_started_at.toNanoseconds();
             if (elapsed >= tick_target_ns) self.tick_expired = true;
-        }
-    }
-
-    pub fn maybeYield(self: *Executor, comptime mode: AnyTask.YieldMode, comptime cancel_mode: YieldCancelMode) if (cancel_mode == .allow_cancel) Cancelable!void else void {
-        // Cancellation is observed even on the fast path, so a CPU-bound loop
-        // that only calls maybeYield() reacts to cancel promptly, like yield().
-        // Must not touch task.state on the error return (see AnyTask.yield).
-        if (cancel_mode == .allow_cancel) {
-            try getCurrentTask().checkCancel();
-        }
-        // Pure time-slice check: each call spends a quantum of the tick budget,
-        // and only when the slice is used up does a real yield happen (letting
-        // other tasks run and I/O get polled). Within the slice this returns
-        // immediately without looking at the queues.
-        self.spendQuantum();
-        if (!self.tickBudgetLeft()) {
-            return getCurrentTask().yield(mode, cancel_mode);
         }
     }
 
@@ -872,6 +865,11 @@ pub const Executor = struct {
         // run() calls must not count toward the per-quantum estimate.
         self.tick_started_at = Timestamp.now(.monotonic);
 
+        // The last park came back with nothing runnable, so the executor is
+        // still idle. Whichever pass first finds work, or returns to the main
+        // task, needs to call leaveIdle.
+        var still_idle: bool = false;
+
         while (true) {
             // Process ready coroutines
             while (self.getNextTask()) |next_task| {
@@ -899,10 +897,14 @@ pub const Executor = struct {
             // Polling with tasks still queued means this pass fell behind.
             if (migrates) self.updateBacklog(!self.run_queue.isEmpty());
             if (has_work) {
+                if (still_idle) {
+                    self.leaveIdle();
+                    still_idle = false;
+                }
                 try self.loop.poll(.zero);
-                self.drainDispatched();
             } else {
-                try self.parkAndSearch(check_ready);
+                still_idle = try self.parkAndSearch(check_ready);
+                if (!still_idle) self.leaveIdle();
             }
 
             // Retune the tick budget from this batch. Skipped when we may have
@@ -933,6 +935,7 @@ pub const Executor = struct {
 
             // Check again after I/O
             if (check_ready and self.main_task.state.load(.acquire).tag == .ready) {
+                if (still_idle) self.leaveIdle();
                 return;
             }
         }
@@ -949,12 +952,11 @@ pub const Executor = struct {
     /// executor park indefinitely, with stealing folded into the pre-park
     /// check, which is also what makes the park's wake protocol sound (see
     /// park).
-    fn parkAndSearch(self: *Executor, check_ready: bool) !void {
+    fn parkAndSearch(self: *Executor, check_ready: bool) !bool {
         if (!migrates) {
             self.bump("parks_full", 1);
             try self.loop.poll(.max);
-            self.drainDispatched();
-            return;
+            return false;
         }
 
         // With nobody to steal from (or to), the probe would only delay the
@@ -962,14 +964,11 @@ pub const Executor = struct {
         if (self.runtime.stealingActive()) {
             self.bump("parks_doze", 1);
             try self.loop.poll(.zero);
-            self.drainDispatched();
-            if (self.checkLocalWork(check_ready)) return self.leaveIdle();
+            if (self.checkLocalWork(check_ready)) return false;
         }
         self.bump("parks_full", 1);
         try self.park(check_ready);
-        if (!self.run_queue.isEmpty() or (check_ready and self.main_task.state.load(.acquire).tag == .ready)) {
-            self.leaveIdle();
-        }
+        return self.run_queue.isEmpty() and (!check_ready or self.main_task.state.load(.acquire).tag != .ready);
     }
 
     /// Leaving the idle path with work in hand, from the probe or a full
@@ -1017,9 +1016,6 @@ pub const Executor = struct {
         const wait: Duration = if (found_work) .zero else if (self.holdBaton()) baton_tick else .max;
         if (wait.value == baton_tick.value) self.bump("baton_parks", 1);
         try self.loop.poll(wait);
-        // Drain before withdrawing the bit, so the post-park work checks
-        // below see the woken batch.
-        self.drainDispatched();
 
         // seq_cst: pairs with the baton holder's release and re-check (see
         // holdBaton), ahead of this executor's baton load in passBaton.
@@ -1036,7 +1032,7 @@ pub const Executor = struct {
             if (batch != 0) {
                 if (self.run_queue.refill(batch, .block) > 0) {
                     _ = self.runtime.stealing.searchers.cmpxchgStrong(1, 0, .acq_rel, .monotonic);
-                    if (!self.run_queue.overflow.isEmpty()) self.runtime.armSearcher(null);
+                    if (!self.run_queue.overflow.isEmpty()) self.runtime.armSearcher(null, self.id);
                     return;
                 }
             }
@@ -1052,7 +1048,7 @@ pub const Executor = struct {
             if (self.stealWork(.any)) return;
             // No main-ready here: only queued (stealable) work justifies
             // arming a fresh searcher.
-            if (self.checkLocalWork(false)) self.runtime.armSearcher(self.id);
+            if (self.checkLocalWork(false)) self.runtime.armSearcher(self.id, self.id);
         }
     }
 
@@ -1125,11 +1121,11 @@ pub const Executor = struct {
     /// and a refill from the overflow queue. Deliberately never steals — see
     /// parkAndSearch for when remote work is taken.
     fn checkLocalWork(self: *Executor, check_main_ready: bool) bool {
-        // Refill from the overflow queue before draining the dispatched queue:
-        // overflow tasks became runnable earlier, and a busy ring has room only
-        // in the slots this pass freed, which a steady completion stream would
-        // fill on every pass. Overflow work counts as work, so a local ring
-        // spill (which doesn't wake the loop) can't put this executor to sleep.
+        // Refill from the overflow queue before the next poll: overflow tasks
+        // became runnable earlier, and a busy ring has room only in the slots
+        // this pass freed, which a steady completion stream would fill on
+        // every poll. Overflow work counts as work, so a local ring spill
+        // (which doesn't wake the loop) can't put this executor to sleep.
         if (!self.run_queue.overflow.isEmpty()) {
             if (migrates) {
                 // The shared queue: a busy ring takes a few tasks per check,
@@ -1148,11 +1144,6 @@ pub const Executor = struct {
                 _ = self.run_queue.fillFromOverflow();
             }
         }
-        // Task wakes can enter the dispatched queue outside any poll: an
-        // operation that completes inline during loop.add finishes on this
-        // thread before its task parks. Every work check must see those, or
-        // a pre-park check can sleep on the only work in existence.
-        self.drainDispatched();
         const main_ready = check_main_ready and self.main_task.state.load(.acquire).tag == .ready;
         return main_ready or !self.run_queue.isEmpty();
     }
@@ -1228,7 +1219,7 @@ pub const Executor = struct {
                 if (hint_start and i == 0) self.bump("steal_hint_hits", 1);
                 // The rest of the loaded ring is still at the victim; point
                 // the next searcher straight at it.
-                self.runtime.armSearcher(victim.id);
+                self.runtime.armSearcher(victim.id, self.id);
                 return true;
             }
         }
@@ -1281,92 +1272,102 @@ pub const Executor = struct {
         // searcher. A lone task behind a waker that never yields is taken by
         // the rescue baton holder (see holdBaton).
         const was_empty = self.run_queue.push(&task.awaitable.wait_node);
-        if (self.draining_wakes) return; // one batched announce after the drain
-        if (!was_empty) self.runtime.armSearcher(self.id);
-    }
-
-    /// Drain the completions the loop handed out instead of calling (null
-    /// callback, see finishCompletion): signal every waiter with per-push
-    /// announces suppressed, then wake sleepers once for the whole batch.
-    /// Runs after every poll and from checkLocalWork, so no park decision
-    /// can miss a pending wake.
-    fn drainDispatched(self: *Executor) void {
-        var first = self.loop.nextDispatched() orelse return;
-
-        self.draining_wakes = true;
-        var count: usize = 0;
-        while (true) {
-            const c = first;
-            if (c.callback != null) {
-                // Not a task wake: a completion with a real callback, only
-                // possible under do_not_call_callbacks.
-                @branchHint(.unlikely);
-                c.call(&self.loop);
-            } else {
-                const waiter: *Waiter = @ptrCast(@alignCast(c.userdata.?));
-                waiter.signal();
-                count += 1;
-            }
-            first = self.loop.nextDispatched() orelse break;
-        }
-        self.draining_wakes = false;
-
-        if (count > 0) {
-            self.bump("drain_batches", 1);
-            self.bump("drain_woken", count);
-            const claims = self.runtime.batchWakeSleepers(self.run_queue.len(), self.id);
-            self.bump("batch_wake_claims", claims);
-        }
+        if (!was_empty) self.runtime.armSearcher(self.id, self.id);
     }
 
     /// Schedule a task from another thread (or no executor context) onto its home
     /// executor, and wake that executor's loop. Goes to the home executor's
     /// overflow queue: the shared one (migration on, any executor may run it) or
     /// the home executor's own (migration off, stays home).
+    /// Safe builds: count a wake from a thread that is not an executor of the
+    /// task's runtime, so `Runtime.deinit` can report one still in progress.
+    fn beginForeignWakeCheck(task: *AnyTask) ?*Runtime {
+        const rt = task.runtime;
+        if (getCurrentExecutorOrNull()) |exec| {
+            if (exec.runtime == rt) return null;
+        }
+        _ = rt.foreign_wakes.fetchAdd(1, .monotonic);
+        return rt;
+    }
+
+    fn endForeignWakeCheck(rt: ?*Runtime) void {
+        if (rt) |r| _ = r.foreign_wakes.fetchSub(1, .release);
+    }
+
     fn scheduleTaskRemote(self: *Executor, task: *AnyTask) void {
         std.debug.assert(task != &self.main_task);
 
         self.run_queue.overflow.push(&task.awaitable.wait_node);
         self.loop.wake();
-        self.runtime.armSearcher(null);
+        self.runtime.armSearcher(null, null);
     }
 
-    /// Schedule a task for execution.
-    /// Atomically transitions task state to .ready and schedules it for execution.
+    /// Schedule a task for execution, recording the wake-up `kind` in its
+    /// state word in the same compare-and-swap that makes it ready.
+    ///
+    /// After that CAS the task is touched again only when this call moved it
+    /// from `.new` or `.waiting` to `.ready`: the task is then in no run queue
+    /// and cannot run until it is queued below, so it cannot finish under us.
+    /// When it was already `.ready`, the CAS is the last touch of the task,
+    /// which is what lets a waiter's wake-up be delivered without a
+    /// reference: the waiter may see it, return and finish right away.
+    ///
+    /// The main task is the exception: it is never queued, its executor runs
+    /// it as soon as it sees `.ready`, so it may already be running while the
+    /// code below wakes its executor. That is safe because the main task is
+    /// part of its executor, which outlives every waker.
+    ///
     /// May migrate the task to the current executor for cache locality.
-    pub fn scheduleTask(task: *AnyTask) void {
+    pub fn scheduleTask(task: *AnyTask, comptime kind: AnyTask.WakeKind) void {
+        const foreign_rt = if (compat.is_safe) beginForeignWakeCheck(task) else {};
+        defer if (compat.is_safe) endForeignWakeCheck(foreign_rt);
+
         var old = task.state.load(.acquire);
         while (true) {
+            var desired = kind.apply(old);
             switch (old.tag) {
-                // Task already finished (race between completion and cancel) - nothing to do
-                .finished => return,
-                // Task is in .ready state (running or about to park).
-                // Set the awaken bit as a park token; processCleanup.park will consume it
-                // and reschedule the task instead of transitioning to .waiting.
-                // The CAS runs even when the token is already set (rewriting the
-                // same value): a coalescing waker must still join the release
-                // sequence on `state`, or the parker's token-consume would not
-                // synchronize with it and the payload published before this wake
-                // (a notify count, a result) could be invisible to the recheck
-                // after the reschedule.
-                .ready => {
-                    const desired = AnyTask.State{ .tag = .ready, .awaken = true };
-                    if (task.state.cmpxchgWeak(old, desired, .acq_rel, .acquire)) |actual| {
-                        old = actual;
-                        continue;
-                    }
-                    return; // Awaken token set; task will handle it before/during next park
+                // A plain wake racing the task's completion: nothing to do. A
+                // wake-up never gets here, because every wait outwaits the
+                // wake-ups sent to it before its task can move on.
+                .finished => {
+                    std.debug.assert(kind == .none);
+                    return;
                 },
-                // Valid states to transition to .ready
-                .new, .waiting => {},
+                // Running or about to park: set the awaken bit as a park
+                // token; processCleanup.park consumes it and reschedules the
+                // task instead of transitioning it to .waiting. The CAS runs
+                // even when nothing changes: a coalescing waker must still
+                // join the release sequence on `state`, or the parker's
+                // token-consume would not synchronize with it and the payload
+                // published before this wake could be invisible to the
+                // recheck after the reschedule.
+                .ready => {
+                    std.debug.assert(kind != .start);
+                    desired.awaken = true;
+                },
+                // Not queued yet. Only the code spawning the task queues it;
+                // until then nothing else may, or the task could run, finish
+                // and be freed while its spawner still uses it. Any other wake
+                // here is a cancel, already recorded in the task's cancel
+                // status and seen once the task runs.
+                .new => {
+                    if (kind != .start) return;
+                    desired.tag = .ready;
+                    desired.awaken = false;
+                },
+                .waiting => {
+                    std.debug.assert(kind != .start);
+                    desired.tag = .ready;
+                    desired.awaken = false;
+                },
             }
-            const desired = AnyTask.State{ .tag = .ready, .awaken = false };
             if (task.state.cmpxchgWeak(old, desired, .acq_rel, .acquire)) |actual| {
                 old = actual;
                 continue;
             }
             break;
         }
+        if (old.tag == .ready) return;
 
         const home_exec = Executor.fromCoroutine(&task.coro);
 
@@ -1427,7 +1428,8 @@ pub const Executor = struct {
                     std.debug.assert(old.tag == .ready);
                     if (old.awaken) {
                         // Pre-woken: consume the token, keep .ready, and reschedule
-                        const desired = AnyTask.State{ .tag = .ready, .awaken = false };
+                        var desired = old;
+                        desired.awaken = false;
                         if (task.state.cmpxchgWeak(old, desired, .acq_rel, .acquire)) |actual| {
                             old = actual;
                             continue;
@@ -1436,7 +1438,8 @@ pub const Executor = struct {
                         return;
                     }
                     // Normal: transition to .waiting
-                    const desired = AnyTask.State{ .tag = .waiting, .awaken = false };
+                    var desired = old;
+                    desired.tag = .waiting;
                     if (task.state.cmpxchgWeak(old, desired, .acq_rel, .acquire)) |actual| {
                         old = actual;
                         continue;
@@ -1644,8 +1647,8 @@ pub fn yield() Cancelable!void {
 /// executor). Returns error.Canceled if the task was canceled. No-op if called
 /// from a thread without an executor.
 pub fn maybeYield() Cancelable!void {
-    const exec = getCurrentExecutorOrNull() orelse return;
-    return exec.maybeYield(.reschedule, .allow_cancel);
+    const task = getCurrentTaskOrNull() orelse return;
+    return task.maybeYield(.allow_cancel);
 }
 
 /// Spawn a task on the current runtime.
@@ -1718,6 +1721,7 @@ pub fn sleep(duration: Duration) Cancelable!void {
     // Nothing to time: don't arm a loop timer just to yield.
     if (duration.value == 0) return yield();
     var waiter: Waiter = .init();
+    defer waiter.deinit();
     // Nothing ever signals this waiter, so the timeout firing is the sleep
     // finishing.
     waiter.timedWait(1, .{ .duration = duration }, .allow_cancel) catch |err| switch (err) {
@@ -1754,6 +1758,14 @@ pub const Runtime = struct {
     worker_start: WorkerStart = .wait,
     workers_stopped: usize = 0,
     teardown: bool = false,
+    /// Wakes in progress from code zio runs on threads that are not its
+    /// executors, see `Waiter.signalExternal`. Unlike wakes from the
+    /// program's own threads, the program cannot stop these before `deinit`,
+    /// so `deinit` waits for them.
+    external_wakes: std.atomic.Value(u32) = .init(0),
+    /// Safe builds: wakes in progress on threads that are not executors of
+    /// this runtime, see `Executor.beginForeignWakeCheck`.
+    foreign_wakes: if (compat.is_safe) std.atomic.Value(u32) else void = if (compat.is_safe) .init(0) else {},
     metrics_monitor: ?std.Thread = null,
     metrics_stop: std.atomic.Value(u32) = .init(0),
     own_self: bool = false,
@@ -1881,7 +1893,7 @@ pub const Runtime = struct {
                 var delta = total;
                 delta.sub(last);
                 last = total;
-                log.info("scheduler: parks probe={d} full={d} baton={d} elections={d} steals={d}/{d} hint_hits={d} rescues={d} drains={d} woken={d} batch_claims={d}", .{
+                log.info("scheduler: parks probe={d} full={d} baton={d} elections={d} steals={d}/{d} hint_hits={d} rescues={d}", .{
                     delta.parks_doze,
                     delta.parks_full,
                     delta.baton_parks,
@@ -1890,9 +1902,6 @@ pub const Runtime = struct {
                     delta.steal_attempts,
                     delta.steal_hint_hits,
                     delta.rescues,
-                    delta.drain_batches,
-                    delta.drain_woken,
-                    delta.batch_wake_claims,
                 });
             };
         }
@@ -1906,6 +1915,23 @@ pub const Runtime = struct {
         if (self.worker_start != .wait) return;
         self.worker_start = start;
         self.worker_cond.broadcast();
+    }
+
+    /// Count a wake from code zio runs on a thread that is not one of its
+    /// executors. Called before the wake makes its task ready, so whatever the
+    /// task does next, `deinit` included, sees the count.
+    pub fn beginExternalWake(self: *Runtime) void {
+        _ = self.external_wakes.fetchAdd(1, .monotonic);
+    }
+
+    /// End a wake counted by `beginExternalWake`, after its last touch of the
+    /// runtime.
+    pub fn endExternalWake(self: *Runtime) void {
+        _ = self.external_wakes.fetchSub(1, .release);
+    }
+
+    fn waitExternalWakes(self: *Runtime) void {
+        while (self.external_wakes.load(.acquire) != 0) os.thread.yield();
     }
 
     /// Stop worker executors and join threads. Used by deinit() and init() error path.
@@ -1942,6 +1968,12 @@ pub const Runtime = struct {
             while (self.workers_stopped < running) {
                 self.worker_cond.wait(&self.worker_mutex);
             }
+            // Executors are about to be torn down; a thread still inside a
+            // wake would touch one after it is freed.
+            self.waitExternalWakes();
+            if (compat.is_safe and self.foreign_wakes.load(.acquire) != 0) {
+                @panic("Runtime.deinit: a thread outside the runtime is still waking a task; stop such threads before deinit");
+            }
             self.teardown = true;
             self.worker_cond.broadcast();
         }
@@ -1953,6 +1985,31 @@ pub const Runtime = struct {
         self.workers.deinit(self.allocator);
     }
 
+    /// Take a stack for a new coroutine: from the calling executor's cache
+    /// when the caller is one of this runtime's executors, otherwise straight
+    /// from the pool (user threads, callback threads, another runtime's
+    /// executor). The cache belongs to the calling thread, not to the executor
+    /// the task is placed on.
+    pub fn acquireStack(self: *Runtime) error{OutOfMemory}!StackInfo {
+        if (getCurrentExecutorOrNull()) |executor| {
+            if (executor.runtime == self) return executor.stack_cache.acquire(&self.stack_pool);
+        }
+        return self.stack_pool.acquire();
+    }
+
+    /// Return a coroutine's stack; the counterpart of `acquireStack`.
+    pub fn releaseStack(self: *Runtime, stack_info: StackInfo) void {
+        if (getCurrentExecutorOrNull()) |executor| {
+            if (executor.runtime == self) return executor.stack_cache.release(&self.stack_pool, stack_info);
+        }
+        self.stack_pool.release(stack_info);
+    }
+
+    /// Shut the runtime down and free it. Every task must have finished, and
+    /// every thread outside the runtime that wakes its tasks (by setting an
+    /// `Event`, sending on a channel, and so on) must have stopped doing so:
+    /// a wake still in progress can touch an executor after it is freed.
+    /// Safe builds panic when they catch either.
     pub fn deinit(self: *Runtime) void {
         const allocator = self.allocator;
 
@@ -1979,10 +2036,6 @@ pub const Runtime = struct {
         // Stop worker executors and join threads (deinits their loops)
         self.shutdownWorkers();
 
-        // All tasks should be complete before deinit. A task holds its stack
-        // until it finishes, so the pool's count of stacks in use covers them.
-        std.debug.assert(self.stack_pool.in_use == 0);
-
         // Clean up ThreadPool (its workers were already done in stop()).
         self.thread_pool.deinit();
 
@@ -1993,6 +2046,11 @@ pub const Runtime = struct {
         }
 
         self.executors.deinit(allocator);
+
+        // All tasks should be complete before deinit. A task holds its stack
+        // until it finishes, so the pool's count of stacks in use covers them
+        // (every executor's cache was flushed back by its deinit above).
+        std.debug.assert(self.stack_pool.in_use == 0);
 
         // Clean up stack pool
         self.stack_pool.deinit();
@@ -2151,7 +2209,11 @@ pub const Runtime = struct {
         return migrates and self.executors.items.len > 1;
     }
 
-    fn armSearcher(self: *Runtime, hint: ?ExecutorId) void {
+    /// Elect one parked executor to look for work, starting at `hint`.
+    /// `caller` is the executor calling, if it is one: it may have its idle
+    /// bit set (inside its own park, where completions wake tasks and the
+    /// pre-park check steals), and must not claim and wake itself.
+    fn armSearcher(self: *Runtime, hint: ?ExecutorId, caller: ?ExecutorId) void {
         if (!migrates) return;
 
         // The two early-return loads pair with the parker: an executor sets its
@@ -2166,7 +2228,7 @@ pub const Runtime = struct {
         if (!self.stealingActive() or (self.stealing.idle_mask.load(.seq_cst) == 0) or (self.stealing.searchers.load(.seq_cst) != 0)) return;
         if (self.stealing.searchers.cmpxchgStrong(0, 1, .seq_cst, .monotonic)) |_| return;
 
-        if (!self.claimAndWake(hint, null)) {
+        if (!self.claimAndWake(hint, caller)) {
             _ = self.stealing.searchers.cmpxchgStrong(1, 0, .acq_rel, .monotonic);
         }
     }
@@ -2206,33 +2268,6 @@ pub const Runtime = struct {
             candidates &= ~bit;
         }
         return false;
-    }
-
-    /// Wake several sleepers at once for `ready` freshly woken tasks in the
-    /// calling executor's ring (Go's injectglist). Bypasses the
-    /// single-searcher token: the token throttles speculative announces, and
-    /// a counted batch is not speculative. Each claimed searcher steals half
-    /// of what remains, so log2(ready) searchers cover the batch; more would
-    /// just race.
-    ///
-    /// A claimed searcher's park exit may release a token it never took;
-    /// that lets one extra election through, it never loses a wake.
-    /// Returns the number of sleepers actually woken.
-    fn batchWakeSleepers(self: *Runtime, ready: usize, hint: ExecutorId) u64 {
-        if (!migrates) return 0;
-
-        if (!self.stealingActive() or ready < 2) return 0;
-        if (self.stealing.idle_mask.load(.seq_cst) == 0) return 0;
-
-        var wakes: usize = 0;
-        var covered: usize = 2; // wakes = ceil(log2(ready))
-        while (covered < ready) : (covered *= 2) wakes += 1;
-        var woken: u64 = 0;
-        while (wakes > 0) : (wakes -= 1) {
-            if (!self.claimAndWake(hint, hint)) break;
-            woken += 1;
-        }
-        return woken;
     }
 
     // Convenience methods that operate on the current coroutine context
@@ -2305,7 +2340,7 @@ pub const Runtime = struct {
     }
 };
 
-test "Runtime: scheduler metrics count parks and drained wakes" {
+test "Runtime: scheduler metrics count parks" {
     if (!metrics_enabled) return error.SkipZigTest;
 
     const runtime = try Runtime.init(std.testing.allocator, .{
@@ -2313,26 +2348,9 @@ test "Runtime: scheduler metrics count parks and drained wakes" {
     });
     defer runtime.deinit();
 
-    // An Async wait goes through waitForIo, so its wake is delivered through
-    // the dispatched queue whether it completes inline or after parking.
-    const waitForIo = @import("common.zig").waitForIo;
-    const Ctx = struct {
-        handle: ev.Async = ev.Async.init(),
-        fn wait(ctx: *@This()) void {
-            waitForIo(&ctx.handle.c) catch {};
-        }
-    };
-    var ctx: Ctx = .{};
-    var handle = try runtime.spawn(Ctx.wait, .{&ctx});
-    defer handle.cancel();
-
     try runtime.sleep(.fromMilliseconds(1));
-    ctx.handle.notify();
-    handle.join();
 
     const m = runtime.schedulerMetrics();
-    try std.testing.expect(m.drain_woken >= 1);
-    try std.testing.expect(m.drain_batches >= 1);
     try std.testing.expect(m.parks_doze + m.parks_full >= 1);
 }
 
@@ -2893,6 +2911,49 @@ test "runtime: maybeYield yields once the tick budget is spent" {
     try std.testing.expect(!group.hasFailed());
 }
 
+test "runtime: maybeYield reports a cancellation that arrives while it is switched out" {
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    const State = struct {
+        calls: usize = 0,
+        canceled: bool = false,
+        missed: bool = false,
+    };
+
+    const loopingTask = struct {
+        fn call(state: *State) Cancelable!void {
+            while (true) {
+                try maybeYield();
+                state.calls += 1;
+                if (state.canceled) {
+                    state.missed = true;
+                    return;
+                }
+            }
+        }
+    }.call;
+
+    // Runs when the looping task has used up its slice and yields.
+    const cancelingTask = struct {
+        fn call(state: *State, target: *JoinHandle(Cancelable!void)) void {
+            state.canceled = true;
+            target.requestCancel();
+        }
+    }.call;
+
+    var state: State = .{};
+    var looping = try runtime.spawn(loopingTask, .{&state});
+    defer looping.cancel();
+    var canceling = try runtime.spawn(cancelingTask, .{ &state, &looping });
+    defer canceling.cancel();
+
+    canceling.join();
+    try std.testing.expectError(error.Canceled, looping.join());
+    try std.testing.expect(state.calls > 0);
+    try std.testing.expect(!state.missed);
+}
+
 test "runtime: sleep from main allows tasks to run" {
     const runtime = try Runtime.init(std.testing.allocator, .{});
     defer runtime.deinit();
@@ -3187,6 +3248,34 @@ test "runtime: wake-before-park awaken bit stress (single executor)" {
 
 test "runtime: wake-before-park awaken bit stress (two executors)" {
     try wakeBeforeParkStress(2);
+}
+
+test "runtime: stacks cached by executors stay bounded and return on deinit" {
+    const runtime = try Runtime.init(std.testing.allocator, .{
+        .executors = .exact(2),
+    });
+    // deinit asserts that every cached stack came back to the pool.
+    defer runtime.deinit();
+
+    const S = struct {
+        fn work() void {}
+    };
+
+    // Tasks spawned here finish on whichever executor runs them, so stacks
+    // flow from this thread's cache to the others' and back through the pool.
+    var group: Group = .init;
+    defer group.cancel();
+    for (0..500) |_| try group.spawn(S.work, .{});
+    try group.wait();
+
+    // Every task has finished; what is still checked out of the pool is
+    // what the executors keep in their caches, plus at most one stack per
+    // executor whose finish cleanup (where the stack is released) has not
+    // run yet: wait() returns when the last task is done, and the cleanup
+    // runs at that executor's next landing site.
+    const executors = runtime.executors.items.len;
+    const bound = executors * (runtime.options.stack_pool.local_cache + 1);
+    try std.testing.expect(runtime.stack_pool.in_use <= bound);
 }
 
 fn wakeBeforeParkStress(executor_count: u6) !void {
