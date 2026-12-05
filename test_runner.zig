@@ -212,25 +212,30 @@ pub fn main(init: std.process.Init) !void {
         const ns_taken = slowest.endTiming(io, gpa, friendly_name);
 
         std.testing.io_instance.deinit();
-        if (std.testing.allocator_instance.deinit() != 0) {
+        const leaked = std.testing.allocator_instance.deinit() != 0;
+        if (leaked) {
             leak += 1;
             Printer.status(.fail, "\n{s}\n\"{s}\" - Memory Leak\n{s}\n", .{ BORDER, friendly_name, BORDER });
         }
 
         var fail_err: ?anyerror = null;
-        if (result) |_| {
-            pass += 1;
-        } else |err| switch (err) {
-            error.SkipZigTest => {
-                skip += 1;
-                status = .skip;
-            },
+        if (result) |_| {} else |err| switch (err) {
+            error.SkipZigTest => status = .skip,
             else => {
                 status = .fail;
-                fail += 1;
                 fail_err = err;
+            },
+        }
+        // A leak fails the test, whatever it returned.
+        if (leaked) status = .fail;
+        switch (status) {
+            .pass => pass += 1,
+            .skip => skip += 1,
+            .fail => {
+                fail += 1;
                 failed_tests.append(gpa, friendly_name) catch {};
             },
+            .text => unreachable,
         }
 
         const ms = @as(f64, @floatFromInt(ns_taken)) / 1_000_000.0;
@@ -267,10 +272,8 @@ pub fn main(init: std.process.Init) !void {
             if (@errorReturnTrace()) |trace| {
                 std.debug.dumpErrorReturnTrace(trace);
             }
-            if (env.fail_first) {
-                break;
-            }
         }
+        if (status == .fail and env.fail_first) break;
     }
 
     for (builtin.test_functions) |t| {
