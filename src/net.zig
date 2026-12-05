@@ -2211,6 +2211,7 @@ test "Stream.Writer.sendFile with a timeout completes a transfer that outlasts i
 
     const start = Timestamp.now(.awake);
     try std.testing.expectEqual(total, try writer.interface.sendFileAll(&fr, .unlimited));
+    try writer.interface.flush();
     try client.shutdown(.send);
     try reader.join();
     try std.testing.expectEqual(total, received);
