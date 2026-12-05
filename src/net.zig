@@ -21,6 +21,7 @@ const waitForIoUncancelable = common.waitForIoUncancelable;
 const timedWaitForIo = common.timedWaitForIo;
 const Timeout = @import("time.zig").Timeout;
 const Duration = @import("time.zig").Duration;
+const Timestamp = @import("time.zig").Timestamp;
 const fillBuf = @import("utils/writer.zig").fillBuf;
 
 const Handle = ev.Backend.NetHandle;
@@ -1424,6 +1425,10 @@ pub const Stream = struct {
             return init(stdIoHandleToZio(stream.socket.handle), buffer);
         }
 
+        /// Sets the timeout of each write, including those of `sendFile`.
+        /// On Windows, `sendFile` with a timeout reads the file and sends it
+        /// through the buffer instead of using TransmitFile, which can't be
+        /// interrupted without resetting the connection.
         pub fn setTimeout(self: *Writer, timeout: Timeout) void {
             self.timeout = timeout;
         }
@@ -1444,6 +1449,12 @@ pub const Stream = struct {
         /// file-origin bytes (header excluded), per the std contract.
         fn sendFileImpl(io_w: *std.Io.Writer, file_reader: *std.Io.File.Reader, limit: std.Io.Limit) std.Io.Writer.FileError!usize {
             const w: *Writer = @alignCast(@fieldParentPtr("interface", io_w));
+
+            // Aborting a TransmitFile resets the connection, so a timeout
+            // that cuts one would end the transfer even if it was making
+            // progress. With a timeout, std's fallback reads the file and
+            // sends it through `drain` instead, one buffer per timed write.
+            if (builtin.os.tag == .windows and w.timeout != .none) return error.Unimplemented;
 
             const header = io_w.buffered();
             const reader_buffered = limit.slice(file_reader.interface.buffered());
@@ -2134,6 +2145,77 @@ test "Stream.Writer.sendFile times out a stalled transfer" {
 
     try std.testing.expectError(error.WriteFailed, writer.interface.sendFileAll(&fr, .unlimited));
     try std.testing.expectEqual(error.Timeout, writer.err.?);
+}
+
+test "Stream.Writer.sendFile with a timeout completes a transfer that outlasts it" {
+    const Io = std.Io;
+    const path = "test-native-sendfile-slow-reader";
+
+    const runtime = try Runtime.init(std.testing.allocator, .{ .thread_pool = .{} });
+    defer runtime.deinit();
+    const io = runtime.io();
+
+    const total = 2 * 1024 * 1024;
+    {
+        var f = try Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
+        defer f.close(io);
+        var fw_buf: [4096]u8 = undefined;
+        var fw = f.writer(io, &fw_buf);
+        const zeros: [4096]u8 = @splat(0);
+        var written: usize = 0;
+        while (written < total) : (written += zeros.len) {
+            try fw.interface.writeAll(&zeros);
+        }
+        try fw.interface.flush();
+    }
+    defer Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    // Reads in small pieces with a pause after each, so the transfer takes
+    // several times the timeout but never stalls for a whole one.
+    const SlowReader = struct {
+        fn run(stream: Stream, received: *usize) !void {
+            var buf: [16 * 1024]u8 = undefined;
+            while (true) {
+                const n = try stream.read(&buf, .none);
+                if (n == 0) break;
+                received.* += n;
+                try runtime_mod.sleep(.fromMilliseconds(5));
+            }
+        }
+    };
+
+    const addr = try IpAddress.parseIp4("127.0.0.1", 0);
+    const server = try addr.listen(.{});
+    defer server.close();
+    try server.socket.setReceiveBufferSize(64 * 1024);
+
+    var client = try tcpConnectToAddress(server.socket.address.ip, .{});
+    defer client.close();
+    try client.socket.setSendBufferSize(64 * 1024);
+
+    var peer = try server.accept(.{});
+    defer peer.close();
+
+    var received: usize = 0;
+    var reader = try runtime.spawn(SlowReader.run, .{ peer, &received });
+    defer reader.cancel();
+
+    var f = try Io.Dir.cwd().openFile(io, path, .{});
+    defer f.close(io);
+    var fr_buf: [4096]u8 = undefined;
+    var fr = f.reader(io, &fr_buf);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = client.writer(&wbuf);
+    writer.setTimeout(.{ .duration = .fromMilliseconds(100) });
+
+    const start = Timestamp.now(.awake);
+    try std.testing.expectEqual(total, try writer.interface.sendFileAll(&fr, .unlimited));
+    try client.shutdown(.send);
+    try reader.join();
+    try std.testing.expectEqual(total, received);
+    // The transfer did outlast the timeout.
+    try std.testing.expect(start.untilNow(.awake).toMilliseconds() > 100);
 }
 
 test "Stream.Writer.sendFile reports the bytes sent before a cancellation" {
