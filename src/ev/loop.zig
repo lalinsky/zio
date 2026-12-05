@@ -499,6 +499,21 @@ pub const LoopState = struct {
             }
         }
     }
+
+    /// Empty the cancel-resend list as the loop is torn down, firing each
+    /// entry's release hook. A worker can acknowledge its cancel after the last
+    /// sweep, and no sweep runs after this. Loop-thread only.
+    fn releaseResend(self: *LoopState) void {
+        while (self.cancel_resend) |node| {
+            self.cancel_resend = node.resend_next;
+            node.resend_next = null;
+            node.resend_key = null;
+            if (node.resend_release) |release| {
+                node.resend_release = null;
+                release(node);
+            }
+        }
+    }
 };
 
 pub const Loop = struct {
@@ -586,6 +601,7 @@ pub const Loop = struct {
 
     pub fn deinit(self: *Loop) void {
         self.assertOwnThread();
+        self.state.releaseResend();
         if (in_debug_mode) current_loop = null;
         // Handles still armed (the loop was stopped) can be notified at any
         // time; turn new notifiers away from the loop and wait out the ones

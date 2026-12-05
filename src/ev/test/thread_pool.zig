@@ -5,6 +5,7 @@ const os_thread = @import("../../os/thread.zig");
 const ResetEvent = os_thread.ResetEvent;
 const os_time = @import("../../os/time.zig");
 const Duration = @import("../../time.zig").Duration;
+const syscall_cancel = @import("../../os/syscall_cancel.zig");
 
 test "ev.ThreadPool: one task" {
     var thread_pool: ev.ThreadPool = undefined;
@@ -491,4 +492,79 @@ fn vmSizeKiB() !u64 {
         return std.fmt.parseInt(u64, fields.next() orelse return error.Unexpected, 10);
     }
     return error.Unexpected;
+}
+
+test "ev.ThreadPool: loop deinit releases canceled work still on the resend list" {
+    if (!syscall_cancel.uses_signal) return error.SkipZigTest;
+
+    var thread_pool: ev.ThreadPool = undefined;
+    try thread_pool.init(.{ .min_threads = 1, .max_threads = 1 });
+    defer thread_pool.deinit();
+
+    var loop: ev.Loop = undefined;
+    try loop.init(.{ .thread_pool = &thread_pool });
+    var loop_alive = true;
+    defer if (loop_alive) loop.deinit();
+    defer thread_pool.stop();
+
+    // Blocks in a cancelable read on an empty pipe until canceled.
+    const Blocker = struct {
+        fd: std.c.fd_t,
+        ready: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        released: usize = 0,
+
+        fn main(work: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(work.userdata));
+            const sc = syscall_cancel.Syscall.begin() catch return;
+            defer sc.finish();
+            self.ready.store(true, .release);
+            var buf: [1]u8 = undefined;
+            while (std.posix.errno(std.c.read(self.fd, &buf, buf.len)) == .INTR) {
+                sc.checkCancel() catch return;
+            }
+        }
+
+        fn completed(ctx: ?*anyopaque, _: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.done.store(true, .release);
+        }
+
+        fn release(work: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(work.userdata));
+            self.released += 1;
+        }
+    };
+
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(0, std.c.pipe(&fds));
+    defer _ = std.c.close(fds[0]);
+    defer _ = std.c.close(fds[1]);
+
+    var blocker: Blocker = .{ .fd = fds[0] };
+    var token: syscall_cancel.Token = .{};
+    var work = ev.Work.init(&Blocker.main, @ptrCast(&blocker));
+    work.cancel_token = &token;
+    work.completion_fn = Blocker.completed;
+    work.completion_context = &blocker;
+    work.resend_release = Blocker.release;
+
+    thread_pool.submit(&work);
+    while (!blocker.ready.load(.acquire)) os_thread.yield();
+
+    // The worker is blocked, so the work goes on the resend list.
+    loop.cancelWork(&work);
+
+    // Let the worker acknowledge without ticking the loop, so no sweep takes
+    // the work off the list. Re-signal in case the first signal was lost.
+    while (!blocker.done.load(.acquire)) {
+        _ = token.signal();
+        os_thread.yield();
+    }
+    try std.testing.expectEqual(0, blocker.released);
+
+    thread_pool.stop();
+    loop.deinit();
+    loop_alive = false;
+    try std.testing.expectEqual(1, blocker.released);
 }
