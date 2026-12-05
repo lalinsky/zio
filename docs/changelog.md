@@ -46,6 +46,8 @@ All notable changes to this project will be documented in this file.
   released the freed task. The task is now freed by whichever of the two drops the last
   reference.
 
+- `Stream.Writer.sendFile` ignored the timeout set with `Stream.Writer.setTimeout` (#973).
+
 - Opening a directory with `allow_directory = false` returned a file handle instead of
   `error.IsDir` on backends that open files on the thread pool (#383).
 
