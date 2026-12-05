@@ -1424,9 +1424,6 @@ pub const Stream = struct {
             return init(stdIoHandleToZio(stream.socket.handle), buffer);
         }
 
-        /// Sets the timeout of each write, including the file transfers of
-        /// `sendFile`. On Windows, a timeout that expires during a file
-        /// transfer resets the connection, as a cancel does.
         pub fn setTimeout(self: *Writer, timeout: Timeout) void {
             self.timeout = timeout;
         }
@@ -2167,7 +2164,6 @@ test "Stream.Writer.sendFile reports the bytes sent before a cancellation" {
     const Outcome = struct {
         completed: bool = false,
         send_result: anyerror!usize = error.Unexpected,
-        writer_err: ?anyerror = null,
         pos: u64 = 0,
         // What the next cancellation point reports after the send returned.
         after: ?anyerror = null,
@@ -2226,9 +2222,6 @@ test "Stream.Writer.sendFile reports the bytes sent before a cancellation" {
             // A single call, so its result is the op's own result.
             out.send_result = writer.interface.sendFile(&fr, .unlimited);
             out.pos = fr.pos;
-            out.writer_err = writer.err;
-            // A send that failed has already reported the cancellation.
-            _ = out.send_result catch return;
             runtime_mod.sleep(.fromMilliseconds(60_000)) catch |err| {
                 out.after = err;
             };
@@ -2254,24 +2247,18 @@ test "Stream.Writer.sendFile reports the bytes sent before a cancellation" {
     try runtime_mod.sleep(.fromMilliseconds(50));
     sender.cancel();
 
-    try std.testing.expect(outcome.completed);
-
-    // Aborting the TransmitFile reset the connection, so the cancellation is
-    // reported in place of the bytes that went out.
-    if (builtin.os.tag == .windows) {
-        try std.testing.expectError(error.WriteFailed, outcome.send_result);
-        try std.testing.expectEqual(error.Canceled, outcome.writer_err.?);
-        return;
-    }
-
     // The bytes that went out are reported and the reader is advanced past
     // them; the cancellation shows up at the next cancellation point instead.
+    try std.testing.expect(outcome.completed);
     const sent = try outcome.send_result;
     try std.testing.expect(sent < total);
     try std.testing.expectEqual(sent, outcome.pos);
     try std.testing.expectEqual(error.Canceled, outcome.after.?);
 
     // The sender closed its end, so the server reads exactly what was sent.
+    // Windows resets the connection when a TransmitFile is aborted, so the
+    // peer can't read the rest there.
+    if (builtin.os.tag == .windows) return;
     try drain_ch.send({});
     try std.testing.expectEqual(sent, try (try events_ch.receive()));
 }

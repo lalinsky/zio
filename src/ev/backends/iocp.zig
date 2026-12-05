@@ -2099,10 +2099,8 @@ fn processCompletion(self: *Self, state: *LoopState, entry: *const windows.OVERL
 
             if (result == windows.FALSE) {
                 const err = net.errnoToSendError(windows.WSAGetLastError());
-                // An error only wins when nothing was sent, except a cancel,
-                // which aborted the chunk and reset the connection (see
-                // NetSendFile).
-                if (data.internal.total > 0 and err != error.Canceled) {
+                // An error only wins when nothing was sent (see NetSendFile).
+                if (data.internal.total > 0) {
                     c.setResult(.net_send_file, data.internal.total);
                 } else {
                     c.setError(err);

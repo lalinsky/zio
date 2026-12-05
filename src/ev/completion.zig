@@ -1028,10 +1028,6 @@ pub const NetSend = struct {
 /// An error or cancel that ends the op after some bytes were sent finishes it
 /// with that count instead, since those bytes can't be taken back; a caller
 /// that tries again from there gets the error, with nothing sent.
-///
-/// On Windows, a cancel that aborts a `TransmitFile` in flight resets the
-/// connection, so the op finishes with error.Canceled even after some bytes
-/// were sent: the connection can't be used for anything but closing.
 pub const NetSendFile = struct {
     c: Completion,
     result_private_do_not_touch: usize = undefined,
