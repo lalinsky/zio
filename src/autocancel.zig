@@ -18,6 +18,7 @@ const AnyTask = @import("task.zig").AnyTask;
 const meta = @import("meta.zig");
 const compat = @import("compat.zig");
 const Timeoutable = @import("common.zig").Timeoutable;
+const zio_options = @import("options.zig").options;
 
 /// Automatically cancels I/O operations on the current task after a timeout.
 /// Multiple AutoCancel instances can be nested - each has its own independent timer.
@@ -801,6 +802,23 @@ test "withTimeout: reports error.Timeout when func overruns" {
     defer rt.deinit();
 
     try std.testing.expectError(error.Timeout, withTimeout(.fromMilliseconds(10), work, .{rt}));
+}
+
+test "withTimeout: a timeout is not reported as a swallowed cancel" {
+    if (!zio_options.debug_cancel) return error.SkipZigTest;
+
+    const work = struct {
+        fn call(rt: *Runtime) !void {
+            try rt.sleep(.fromMilliseconds(500));
+        }
+    }.call;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    try std.testing.expectError(error.Timeout, withTimeout(.fromMilliseconds(10), work, .{rt}));
+    try rt.sleep(.fromMilliseconds(1));
+    try std.testing.expect(!getCurrentTask().cancel_debug.reported);
 }
 
 test "withTimeout: func's own error passes through unchanged" {

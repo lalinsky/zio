@@ -225,6 +225,10 @@ pub const AnyTask = struct {
 
     const CancelDebug = struct {
         addrs: [32]usize = undefined,
+        /// Where the last error.Canceled was delivered, until it is put back or
+        /// turned into a timeout. One slot: with several errors delivered and
+        /// one of them swallowed, accounting for another one clears it and the
+        /// swallowed one goes unreported.
         trace: ?std.debug.StackTrace = null,
         reported: bool = false,
         /// Nesting depth of waits that handle a cancellation themselves.
@@ -565,6 +569,8 @@ pub const AnyTask = struct {
                     current = prev;
                     continue;
                 }
+                // The delivered error became a timeout, so it was not swallowed.
+                if (zio_options.debug_cancel) self.cancel_debug.trace = null;
                 return true;
             }
 
