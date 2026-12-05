@@ -66,6 +66,10 @@ All notable changes to this project will be documented in this file.
   between initializing and deinitializing watchers that could leave the wrong OS signal
   handler installed.
 
+- With `debug_cancel`, a timeout that `AutoCancel.check` or `withTimeout` turned into
+  `error.Timeout` was reported as a swallowed cancel at the task's next wait (#972), and a
+  swallowed cancel went unreported if the task later handled another one.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 

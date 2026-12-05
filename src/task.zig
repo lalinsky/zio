@@ -225,6 +225,10 @@ pub const AnyTask = struct {
 
     const CancelDebug = struct {
         addrs: [32]usize = undefined,
+        /// Errors delivered by `checkCancel` and not yet put back by `recancel`
+        /// or turned into a timeout by `checkAutoCancel`.
+        unhandled: u32 = 0,
+        /// Where the oldest of the `unhandled` errors was delivered.
         trace: ?std.debug.StackTrace = null,
         reported: bool = false,
         /// Nesting depth of waits that handle a cancellation themselves.
@@ -542,7 +546,7 @@ pub const AnyTask = struct {
                 continue;
             }
             // The delivered error is pending again, so it was not swallowed.
-            if (zio_options.debug_cancel) self.cancel_debug.trace = null;
+            self.debugCancelHandled();
             break;
         }
     }
@@ -565,6 +569,8 @@ pub const AnyTask = struct {
                     current = prev;
                     continue;
                 }
+                // The delivered error became a timeout, so it was not swallowed.
+                self.debugCancelHandled();
                 return true;
             }
 
@@ -626,10 +632,23 @@ pub const AnyTask = struct {
             }
             if (zio_options.debug_cancel) {
                 const d = &self.cancel_debug;
-                d.trace = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &d.addrs);
+                if (d.unhandled == 0) {
+                    d.trace = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &d.addrs);
+                }
+                d.unhandled += 1;
             }
             return error.Canceled;
         }
+    }
+
+    /// One delivered error was accounted for. Saturates, since `checkAutoCancel`
+    /// can be handed an error.Canceled that no cancellation point of this task
+    /// delivered.
+    fn debugCancelHandled(self: *AnyTask) void {
+        if (!zio_options.debug_cancel) return;
+        const d = &self.cancel_debug;
+        d.unhandled -|= 1;
+        if (d.unhandled == 0) d.trace = null;
     }
 
     /// The task is about to park on a cancelable wait. If a cancellation was
@@ -638,8 +657,8 @@ pub const AnyTask = struct {
     /// forever. Reports the first occurrence per task.
     fn reportSwallowedCancel(self: *AnyTask) void {
         const d = &self.cancel_debug;
-        if (d.reported or d.exempt > 0) return;
-        const trace = d.trace orelse return;
+        if (d.reported or d.exempt > 0 or d.unhandled == 0) return;
+        const trace = d.trace.?;
         const status: CanceledStatus = @bitCast(self.canceled_status.load(.acquire));
         if (status.pending_errors > 0 or status.shield.active()) return;
         d.reported = true;
