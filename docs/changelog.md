@@ -47,6 +47,8 @@ All notable changes to this project will be documented in this file.
   reference.
 
 - `Stream.Writer.sendFile` ignored the timeout set with `Stream.Writer.setTimeout` (#973).
+  On Windows, a timeout or cancel during the transfer resets the connection, so it is now
+  reported as such, not as the bytes sent before it.
 
 - Opening a directory with `allow_directory = false` returned a file handle instead of
   `error.IsDir` on backends that open files on the thread pool (#383).
