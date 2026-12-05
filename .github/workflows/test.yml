@@ -156,3 +156,23 @@ jobs:
       timeout-minutes: 10
       env:
         TEST_VERBOSE: 2
+
+  # Builds with debug_cancel, so the tests of the swallowed-cancel report run.
+  debug_cancel:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: '0.17.0'
+
+    - name: Build and test
+      shell: bash
+      run: ./check.sh --debug-cancel
+      timeout-minutes: 10
+      env:
+        TEST_VERBOSE: 2

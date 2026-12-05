@@ -12,6 +12,7 @@ TEST_FILTER=""
 TARGET=""
 BACKEND=""
 SCHEDULING=""
+DEBUG_CANCEL=false
 USE_WINE=false
 USE_QEMU=false
 NO_EXEC=false
@@ -21,7 +22,7 @@ NO_LOG_CAPTURE=false
 
 # Parse arguments
 usage() {
-  echo "Usage: $0 [--filter \"test name\"] [--target <target>] [--backend <backend>] [--scheduling <mode>] [--wine] [--qemu] [--no-exec] [--coverage] [--ci] [--full] [--release] [--verbose] [--no-log-capture] [--timeout <seconds>]"
+  echo "Usage: $0 [--filter \"test name\"] [--target <target>] [--backend <backend>] [--scheduling <mode>] [--debug-cancel] [--wine] [--qemu] [--no-exec] [--coverage] [--ci] [--full] [--release] [--verbose] [--no-log-capture] [--timeout <seconds>]"
 }
 while [[ $# -gt 0 ]]; do
     case $1 in
@@ -44,6 +45,10 @@ while [[ $# -gt 0 ]]; do
         --scheduling)
             [[ $# -ge 2 ]] || { echo "--scheduling requires an argument"; usage; exit 1; }
             SCHEDULING="$2"; shift 2
+            ;;
+        --debug-cancel)
+            DEBUG_CANCEL=true
+            shift
             ;;
         --wine)
             USE_WINE=true
@@ -120,6 +125,10 @@ fi
 if [ -n "$SCHEDULING" ]; then
     echo "Scheduling: $SCHEDULING"
     BUILD_ARGS+=("-Dscheduling=$SCHEDULING")
+fi
+if [ "$DEBUG_CANCEL" = true ]; then
+    echo "Debug cancel: on"
+    BUILD_ARGS+=(-Ddebug_cancel=true)
 fi
 
 if [ -n "$BACKEND" ]; then
