@@ -821,6 +821,35 @@ test "withTimeout: a timeout is not reported as a swallowed cancel" {
     try std.testing.expect(!getCurrentTask().cancel_debug.reported);
 }
 
+test "AutoCancel: a swallowed cancel is reported when another one was handled" {
+    if (!zio_options.debug_cancel) return error.SkipZigTest;
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    var outer = AutoCancel.init;
+    defer outer.clear();
+    var inner = AutoCancel.init;
+    defer inner.clear();
+
+    outer.set(.fromMilliseconds(10));
+    inner.set(.fromMilliseconds(10));
+
+    // Both fire while shielded, so two errors are pending once it ends.
+    rt.beginShield();
+    try rt.sleep(.fromMilliseconds(50));
+    rt.endShield();
+
+    // The first is swallowed, the second is handled as the inner timeout.
+    rt.sleep(.fromSeconds(1)) catch {};
+    rt.sleep(.fromSeconds(1)) catch |err| {
+        try std.testing.expect(inner.check(err));
+    };
+
+    try rt.sleep(.fromMilliseconds(1));
+    try std.testing.expect(getCurrentTask().cancel_debug.reported);
+}
+
 test "withTimeout: func's own error passes through unchanged" {
     const work = struct {
         fn call(_: *Runtime) error{ Boom, Canceled }!void {
