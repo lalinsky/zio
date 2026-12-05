@@ -138,6 +138,12 @@ pub const RuntimeOptions = struct {
     thread_pool: ev.ThreadPool.Options = .{},
     stack_pool: StackPoolConfig = .{
         .maximum_size = 8 * 1024 * 1024,
+        // std's panic handler removes the stack growth handler before it
+        // prints the trace, so a panic has to fit in the committed part of the
+        // stack. Printing the trace needs about 96 KiB in Debug and 28 KiB in
+        // release builds, on top of the task's own use. With `zio.debug_io` as
+        // std's debug Io, the rest of the stack is committed before that, so
+        // programs using it can lower this.
         .committed_size = 256 * 1024,
     },
     /// When non-zero, a monitor thread logs the scheduler counters'
