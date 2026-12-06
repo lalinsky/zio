@@ -1576,7 +1576,8 @@ pub fn getThreadRole() ThreadRole {
 ///
 /// Inside a region, waits block the calling thread instead of parking the task
 /// (`getWaitableTaskOrNull` reports no task) and the stderr lock treats the
-/// caller as one that must never wait for a parked holder.
+/// caller as one that must never wait for a parked holder. `yield` asserts
+/// that it is not called inside one.
 ///
 /// **Regions must be exited on the thread that entered them, with no
 /// suspension point in between.** The depth lives on the `Executor`, so a task
@@ -1632,6 +1633,8 @@ pub fn yield() Cancelable!void {
         os.thread.yield();
         return;
     };
+    // A yield switches tasks, which a no-suspend region forbids.
+    std.debug.assert(exec.no_suspend == 0);
     const task = exec.current_task orelse {
         os.thread.yield();
         return;
