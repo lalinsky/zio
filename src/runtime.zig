@@ -1456,6 +1456,12 @@ pub const Executor = struct {
                 self.pending_cleanup = .none;
                 task.state.store(.{ .tag = .finished }, .release);
                 task.releaseCoro(self.runtime);
+                // This runs in whichever task resumed next, possibly one in the
+                // middle of a wait, and dropping the last reference frees the
+                // task with the runtime's allocator, which may wait on a lock.
+                // Such a wait must block the thread, not park that task.
+                beginNoSuspend();
+                defer endNoSuspend();
                 finishTask(&task.awaitable);
             },
         }
