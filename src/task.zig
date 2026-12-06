@@ -392,6 +392,8 @@ pub const AnyTask = struct {
     /// because the task may have migrated to another executor thread.
     pub fn yieldFrom(self: *AnyTask, initial_executor: *Executor, comptime mode: YieldMode, comptime cancel_mode: Executor.YieldCancelMode) if (cancel_mode == .allow_cancel) Cancelable!void else void {
         var executor = initial_executor;
+        // A no-suspend region must be exited on the executor that entered it.
+        std.debug.assert(executor.no_suspend == 0);
 
         // Check and consume cancellation flag before yielding (unless no_cancel).
         // On the cancel-error return, `state` must be left untouched: the tag is

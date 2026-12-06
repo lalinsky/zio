@@ -1456,6 +1456,12 @@ pub const Executor = struct {
                 self.pending_cleanup = .none;
                 task.state.store(.{ .tag = .finished }, .release);
                 task.releaseCoro(self.runtime);
+                // This runs in whichever task resumed next, possibly one in the
+                // middle of a wait, and dropping the last reference frees the
+                // task with the runtime's allocator, which may wait on a lock.
+                // Such a wait must block the thread, not park that task.
+                beginNoSuspend();
+                defer endNoSuspend();
                 finishTask(&task.awaitable);
             },
         }
@@ -1570,7 +1576,8 @@ pub fn getThreadRole() ThreadRole {
 ///
 /// Inside a region, waits block the calling thread instead of parking the task
 /// (`getWaitableTaskOrNull` reports no task) and the stderr lock treats the
-/// caller as one that must never wait for a parked holder.
+/// caller as one that must never wait for a parked holder. Switching tasks
+/// inside one, by `yield` or otherwise, trips an assertion.
 ///
 /// **Regions must be exited on the thread that entered them, with no
 /// suspension point in between.** The depth lives on the `Executor`, so a task

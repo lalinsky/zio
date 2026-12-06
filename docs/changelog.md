@@ -75,6 +75,9 @@ All notable changes to this project will be documented in this file.
   `error.Timeout` was reported as a swallowed cancel at the task's next wait (#972), and a
   swallowed cancel went unreported if the task later handled another one.
 
+- Fixed a crash when a task's memory was freed with an allocator that had to wait on a lock,
+  such as a debug allocator capturing a stack trace.
+
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
 
