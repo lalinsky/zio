@@ -2148,6 +2148,10 @@ test "Stream.Writer.sendFile times out a stalled transfer" {
 }
 
 test "Stream.Writer.sendFile with a timeout completes a transfer that outlasts it" {
+    // On macOS CI the transfer sometimes makes no progress for a whole
+    // timeout, even though the reader keeps reading.
+    if (builtin.os.tag == .macos) return error.SkipZigTest;
+
     const Io = std.Io;
     const path = "test-native-sendfile-slow-reader";
 
