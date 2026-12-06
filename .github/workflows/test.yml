@@ -20,7 +20,9 @@ jobs:
           - { os: macos-latest, target: native, backends: 'kqueue poll' }
           - { os: macos-15-intel, target: native, backends: 'kqueue poll' }
           - { os: windows-latest, target: native, backends: 'iocp poll' }
-          - { os: ubuntu-24.04, target: x86_64-windows, wine: true, backends: 'iocp poll' }
+          # Wine is disabled: its runs fail too often for reasons unrelated to
+          # the change under test. Use `./check.sh --target x86_64-windows --wine` locally.
+          # - { os: ubuntu-24.04, target: x86_64-windows, wine: true, backends: 'iocp poll' }
           - { os: ubuntu-24.04, target: arm-linux, qemu: true, backends: 'linux epoll poll' }
           - { os: ubuntu-24.04, target: thumb-linux, qemu: true, backends: 'linux epoll poll' }
           - { os: ubuntu-24.04, target: x86-linux, qemu: true, backends: 'linux epoll poll' }
