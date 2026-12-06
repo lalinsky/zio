@@ -552,7 +552,11 @@ test "ev.ThreadPool: loop deinit releases canceled work still on the resend list
     thread_pool.submit(&work);
     while (!blocker.ready.load(.acquire)) os_thread.yield();
 
-    // The worker is blocked, so the work goes on the resend list.
+    // Request the cancel on the token first, so cancelWork sends no signal and
+    // the worker is still blocked when cancelWork checks it. A woken worker
+    // could otherwise acknowledge in between, and the work would be released
+    // at once instead of going on the resend list.
+    _ = token.cancel();
     loop.cancelWork(&work);
 
     // Let the worker acknowledge without ticking the loop, so no sweep takes
