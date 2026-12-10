@@ -34,6 +34,10 @@ All notable changes to this project will be documented in this file.
 - Added `Dir.readFileAlloc`, `Dir.readFileBuf`, `Dir.writeFile` and `Dir.createDirPath`
   (`mkdir -p`).
 
+- Added `Dir.copyFile` and `zio.fs.copyFile`. The copy is written to a temporary file and
+  renamed into place. It copies the source's permission bits unless `mode` is given, and
+  `replace = false` makes it fail with `error.PathAlreadyExists` instead of overwriting.
+
 - Added cwd-relative `zio.fs` functions for the `Dir` path operations that lacked one:
   `readFileAlloc`, `readFileBuf`, `writeFile`, `createDirPath`, `renamePreserve`,
   `readLink`, `symLink`, `hardLink`, `realPath` (for `Dir.realPathFile`),

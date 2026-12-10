@@ -137,6 +137,11 @@ pub fn createFile(path: []const u8, flags: os.fs.FileCreateFlags) Dir.CreateFile
     return cwd.createFile(path, flags);
 }
 
+pub fn copyFile(src_path: []const u8, dest_path: []const u8, options: Dir.CopyFileOptions) Dir.CopyFileError!void {
+    const cwd = Dir.cwd();
+    return cwd.copyFile(src_path, cwd, dest_path, options);
+}
+
 pub fn createAtomicFile(dest_path: []const u8, options: Dir.CreateAtomicFileOptions) Dir.CreateAtomicFileError!AtomicFile {
     const cwd = Dir.cwd();
     return cwd.createAtomicFile(dest_path, options);
@@ -387,6 +392,68 @@ pub const Dir = struct {
             return atomicFileInit(std.Io.Dir.path.basename(dest_path), parent, true, options);
         }
         return atomicFileInit(dest_path, self, false, options);
+    }
+
+    pub const CopyFileOptions = struct {
+        /// Permission bits for the new file. `null` copies them from the
+        /// source, unaffected by the umask.
+        mode: ?os.fs.mode_t = null,
+        /// Replace a file already at the destination. When false, fail with
+        /// `error.PathAlreadyExists` instead.
+        replace: bool = true,
+    };
+
+    pub const CopyFileError = OpenFileError || StatError || CreateAtomicFileError ||
+        File.SetPermissionsError || File.ReadError || File.WriteError ||
+        AtomicFile.ReplaceError || AtomicFile.LinkError;
+
+    /// Copy the contents of `src_path` to `dest_path` in `dest_dir`. The copy
+    /// is written to a temporary file next to the destination and renamed
+    /// into place, so readers never see a partial file.
+    pub fn copyFile(self: Dir, src_path: []const u8, dest_dir: Dir, dest_path: []const u8, options: CopyFileOptions) CopyFileError!void {
+        const src = try self.openFile(src_path, .{});
+        defer src.close();
+
+        const mode = options.mode orelse (try src.stat()).mode & 0o7777;
+
+        var atomic_file = try dest_dir.createAtomicFile(dest_path, .{ .mode = mode });
+        defer atomic_file.deinit();
+        const dest = atomic_file.file;
+
+        // The create mode is subject to the umask; set it explicitly so a
+        // copied mode comes through intact.
+        if (options.mode == null and builtin.os.tag != .windows) {
+            try dest.setPermissions(mode);
+        }
+
+        var buffer: [32 * 1024]u8 = undefined;
+        var iovec_storage: [1]os.iovec = undefined;
+        var streaming = resolveMode(src) == .streaming;
+        var offset: u64 = 0;
+        while (true) {
+            const n = if (streaming)
+                try src.readStreaming(.fromSlice(&buffer, &iovec_storage))
+            else
+                src.read(&buffer, offset) catch |err| switch (err) {
+                    error.Unseekable => {
+                        streaming = true;
+                        continue;
+                    },
+                    else => |e| return e,
+                };
+            if (n == 0) break;
+            var written: usize = 0;
+            while (written < n) {
+                written += try dest.write(buffer[written..n], offset + written);
+            }
+            offset += n;
+        }
+
+        if (options.replace) {
+            try atomic_file.replace();
+        } else {
+            try atomic_file.link();
+        }
     }
 
     pub const CreateTempFileOptions = struct {
@@ -2147,6 +2214,7 @@ test {
     _ = setFilePermissions;
     _ = setFileOwner;
     _ = setFileTimestamps;
+    _ = copyFile;
     _ = stdin;
     _ = stdout;
     _ = stderr;
@@ -2669,6 +2737,76 @@ test "Dir: writeFile, readFileAlloc and readFileBuf" {
     try std.testing.expectEqual(0, (try t.dir.readFileBuf("empty.txt", &.{})).len);
 
     try std.testing.expectError(error.FileNotFound, t.dir.readFileBuf("missing.txt", &buf));
+}
+
+test "Dir: copyFile" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    // Bigger than the copy buffer, with a pattern that catches misplaced chunks.
+    var data: [100 * 1024 + 7]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 251);
+    {
+        const file = try t.dir.createFile("src.bin", .{});
+        defer file.close();
+        var off: usize = 0;
+        while (off < data.len) off += try file.write(data[off..], off);
+    }
+
+    try t.dir.copyFile("src.bin", t.dir, "dst.bin", .{});
+    var check: [data.len + 1]u8 = undefined;
+    {
+        const file = try t.dir.openFile("dst.bin", .{});
+        defer file.close();
+        var off: usize = 0;
+        while (true) {
+            const n = try file.read(check[off..], off);
+            if (n == 0) break;
+            off += n;
+        }
+        try std.testing.expectEqualSlices(u8, &data, check[0..off]);
+    }
+
+    // An empty source.
+    {
+        const file = try t.dir.createFile("empty", .{});
+        file.close();
+    }
+    try t.dir.copyFile("empty", t.dir, "empty_copy", .{});
+    try std.testing.expectEqual(0, (try t.dir.statPath("empty_copy")).size);
+
+    // Replacing an existing destination, or refusing to.
+    try t.dir.copyFile("empty", t.dir, "dst.bin", .{});
+    try std.testing.expectEqual(0, (try t.dir.statPath("dst.bin")).size);
+    try std.testing.expectError(error.PathAlreadyExists, t.dir.copyFile("src.bin", t.dir, "dst.bin", .{ .replace = false }));
+    try std.testing.expectEqual(0, (try t.dir.statPath("dst.bin")).size);
+
+    // Into a subdirectory.
+    try t.dir.createDir("sub", 0o755);
+    try t.dir.copyFile("src.bin", t.dir, "sub/copy.bin", .{});
+    try std.testing.expectEqual(data.len, (try t.dir.statPath("sub/copy.bin")).size);
+
+    try std.testing.expectError(error.FileNotFound, t.dir.copyFile("missing", t.dir, "x", .{}));
+}
+
+test "Dir: copyFile permissions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    {
+        const file = try t.dir.createFile("src", .{});
+        defer file.close();
+        // Bits a typical 022 umask would strip.
+        try file.setPermissions(0o767);
+    }
+
+    try t.dir.copyFile("src", t.dir, "copied", .{});
+    try std.testing.expectEqual(0o767, (try t.dir.statPath("copied")).mode & 0o7777);
+
+    try t.dir.copyFile("src", t.dir, "explicit", .{ .mode = 0o600 });
+    try std.testing.expectEqual(0o600, (try t.dir.statPath("explicit")).mode & 0o7777);
 }
 
 test "Dir: setPermissions" {
