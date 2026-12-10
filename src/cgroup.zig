@@ -109,7 +109,7 @@ fn parseV2(content: []const u8) ?f64 {
 /// affinity-only path. Uses `zio.fs`, which runs synchronously here because
 /// there is no current task during runtime init.
 fn readFile(path: []const u8, buf: []u8) ?[]const u8 {
-    const file = fs.openFile(path) catch return null;
+    const file = fs.openFile(path, .{}) catch return null;
     defer file.close();
     const n = file.read(buf, 0) catch return null;
     if (n == 0) return null;

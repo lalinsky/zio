@@ -1011,7 +1011,7 @@ fn exchangeTcp(
 
 /// Reads and parses the hosts file at `path`, setting `mtime_out` only on success.
 fn loadHosts(allocator: std.mem.Allocator, path: []const u8, mtime_out: *i96) (Cancelable || error{LoadFailed})!Hosts {
-    const file = fs.openFile(path) catch |err| switch (err) {
+    const file = fs.openFile(path, .{}) catch |err| switch (err) {
         error.Canceled => |e| return e,
         else => {
             log.warn("dns: failed to open {s}: {}", .{ path, err });
@@ -1045,7 +1045,7 @@ fn loadHosts(allocator: std.mem.Allocator, path: []const u8, mtime_out: *i96) (C
 /// only on success. A file that is missing or that cannot be opened or read
 /// for good is the default configuration.
 fn loadResolvConf(allocator: std.mem.Allocator, path: []const u8, mtime_out: *i96) (Cancelable || error{LoadFailed})!ResolvConf {
-    const file = fs.openFile(path) catch |err| switch (err) {
+    const file = fs.openFile(path, .{}) catch |err| switch (err) {
         error.Canceled => |e| return e,
         error.FileNotFound,
         error.NotDir,

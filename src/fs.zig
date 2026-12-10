@@ -27,20 +27,36 @@ pub const Handle = os.fs.fd_t;
 /// zio's std.Io integration. Imported for `debug_io` and `zioFileToStd`; the
 /// mutual fs<->io import is fine (no comptime cycle).
 const zio_io = @import("io.zig");
+const runtime_mod = @import("runtime.zig");
 
 pub const max_vecs = switch (builtin.os.tag) {
     .windows => 1,
     else => 16,
 };
 
-pub fn openDir(path: []const u8) Dir.OpenDirError!Dir {
+pub fn openDir(path: []const u8, flags: os.fs.DirOpenFlags) Dir.OpenDirError!Dir {
     const cwd = Dir.cwd();
-    return cwd.openDir(path, .{});
+    return cwd.openDir(path, flags);
 }
 
-pub fn openFile(path: []const u8) Dir.OpenFileError!File {
+pub fn openFile(path: []const u8, flags: os.fs.FileOpenFlags) Dir.OpenFileError!File {
     const cwd = Dir.cwd();
-    return cwd.openFile(path, .{});
+    return cwd.openFile(path, flags);
+}
+
+pub fn readFileAlloc(path: []const u8, allocator: std.mem.Allocator, limit: std.Io.Limit) Dir.ReadFileAllocError![]u8 {
+    const cwd = Dir.cwd();
+    return cwd.readFileAlloc(path, allocator, limit);
+}
+
+pub fn readFileBuf(path: []const u8, buffer: []u8) Dir.ReadFileError![]u8 {
+    const cwd = Dir.cwd();
+    return cwd.readFileBuf(path, buffer);
+}
+
+pub fn writeFile(path: []const u8, data: []const u8) Dir.WriteFileError!void {
+    const cwd = Dir.cwd();
+    return cwd.writeFile(path, data);
 }
 
 pub fn deleteDir(path: []const u8) Dir.DeleteDirError!void {
@@ -66,6 +82,53 @@ pub fn rename(old_path: []const u8, new_path: []const u8) Dir.RenameError!void {
 pub fn createDir(path: []const u8, mode: os.fs.mode_t) Dir.CreateDirError!void {
     const cwd = Dir.cwd();
     return cwd.createDir(path, mode);
+}
+
+pub fn createDirPath(path: []const u8, mode: os.fs.mode_t) Dir.CreateDirPathError!void {
+    const cwd = Dir.cwd();
+    return cwd.createDirPath(path, mode);
+}
+
+pub fn renamePreserve(old_path: []const u8, new_path: []const u8) Dir.RenamePreserveError!void {
+    const cwd = Dir.cwd();
+    return cwd.renamePreserve(old_path, cwd, new_path);
+}
+
+pub fn readLink(path: []const u8, buffer: []u8) Dir.ReadLinkError![]u8 {
+    const cwd = Dir.cwd();
+    return cwd.readLink(path, buffer);
+}
+
+pub fn symLink(target: []const u8, link_path: []const u8, flags: os.fs.SymLinkFlags) Dir.SymLinkError!void {
+    const cwd = Dir.cwd();
+    return cwd.symLink(target, link_path, flags);
+}
+
+pub fn hardLink(old_path: []const u8, new_path: []const u8, flags: os.fs.HardLinkFlags) Dir.HardLinkError!void {
+    const cwd = Dir.cwd();
+    return cwd.hardLink(old_path, cwd, new_path, flags);
+}
+
+/// Resolve `path` to an absolute, canonical path in `buffer`. The top-level
+/// counterpart of `Dir.realPathFile`.
+pub fn realPath(path: []const u8, buffer: []u8) Dir.RealPathFileError![]u8 {
+    const cwd = Dir.cwd();
+    return cwd.realPathFile(path, buffer);
+}
+
+pub fn setFilePermissions(path: []const u8, mode: os.fs.mode_t, flags: os.fs.PathSetFlags) Dir.SetPermissionsError!void {
+    const cwd = Dir.cwd();
+    return cwd.setFilePermissions(path, mode, flags);
+}
+
+pub fn setFileOwner(path: []const u8, uid: ?os.fs.uid_t, gid: ?os.fs.gid_t, flags: os.fs.PathSetFlags) Dir.SetOwnerError!void {
+    const cwd = Dir.cwd();
+    return cwd.setFileOwner(path, uid, gid, flags);
+}
+
+pub fn setFileTimestamps(path: []const u8, timestamps: os.fs.FileTimestamps, flags: os.fs.PathSetFlags) Dir.SetTimestampsError!void {
+    const cwd = Dir.cwd();
+    return cwd.setFileTimestamps(path, timestamps, flags);
 }
 
 pub fn createFile(path: []const u8, flags: os.fs.FileCreateFlags) Dir.CreateFileError!File {
@@ -204,12 +267,89 @@ pub const Dir = struct {
         return .{ .fd = result.fd, .streaming_route = result.streaming_route };
     }
 
+    pub const ReadFileError = OpenFileError || File.ReadError || error{StreamTooLong};
+    pub const ReadFileAllocError = ReadFileError || std.mem.Allocator.Error;
+
+    /// Read the whole file at `path` into a newly allocated slice owned by the
+    /// caller. Fails with `error.StreamTooLong` if the file holds more than
+    /// `limit` bytes.
+    pub fn readFileAlloc(self: Dir, path: []const u8, allocator: std.mem.Allocator, limit: std.Io.Limit) ReadFileAllocError![]u8 {
+        const file = try self.openFile(path, .{});
+        defer file.close();
+        var r = file.reader(&.{});
+        return r.interface.allocRemaining(allocator, limit) catch |err| switch (err) {
+            error.ReadFailed => return readerError(&r),
+            else => |e| return e,
+        };
+    }
+
+    /// Read the whole file at `path` into `buffer`, returning the filled part.
+    /// Fails with `error.StreamTooLong` if the file does not fit.
+    pub fn readFileBuf(self: Dir, path: []const u8, buffer: []u8) ReadFileError![]u8 {
+        const file = try self.openFile(path, .{});
+        defer file.close();
+        var r = file.reader(&.{});
+        const n = r.interface.readSliceShort(buffer) catch return readerError(&r);
+        if (n == buffer.len) {
+            var probe: [1]u8 = undefined;
+            const extra = r.interface.readSliceShort(&probe) catch return readerError(&r);
+            if (extra != 0) return error.StreamTooLong;
+        }
+        return buffer[0..n];
+    }
+
+    pub const WriteFileError = CreateFileError || File.WriteError;
+
+    /// Create the file at `path`, truncating it if it exists, and write all
+    /// of `data` to it.
+    pub fn writeFile(self: Dir, path: []const u8, data: []const u8) WriteFileError!void {
+        const file = try self.createFile(path, .{ .truncate = true });
+        defer file.close();
+        try file.writeAll(data, 0);
+    }
+
+    // The readers in readFile* never set a timeout.
+    fn readerError(r: *const FileReader) File.ReadError {
+        return switch (r.err.?) {
+            error.Timeout => unreachable,
+            else => |e| e,
+        };
+    }
+
     pub const CreateDirError = os.fs.DirCreateDirError || Cancelable;
 
     pub fn createDir(self: Dir, path: []const u8, mode: os.fs.mode_t) CreateDirError!void {
         var op = ev.DirCreateDir.init(self.fd, path, mode);
         try waitForIo(&op.c);
         try op.getResult();
+    }
+
+    pub const CreateDirPathError = CreateDirError || StatError;
+
+    /// Create the directory at `path` along with any missing parents, like
+    /// `mkdir -p`. Succeeds if it already exists as a directory, and fails
+    /// with `error.NotDir` if something else is in the way.
+    pub fn createDirPath(self: Dir, path: []const u8, mode: os.fs.mode_t) CreateDirPathError!void {
+        var end = path.len;
+        while (true) {
+            const created = self.createDir(path[0..end], mode);
+            created catch |err| switch (err) {
+                error.PathAlreadyExists => {
+                    const info = try self.statPath(path[0..end]);
+                    if (info.kind != .directory) return error.NotDir;
+                },
+                error.FileNotFound => {
+                    // Back up to the parent and create that first.
+                    end = (std.fs.path.dirname(path[0..end]) orelse return err).len;
+                    continue;
+                },
+                else => return err,
+            };
+            if (end == path.len) return;
+            // Move forward to the next component.
+            while (end < path.len and std.fs.path.isSep(path[end])) end += 1;
+            while (end < path.len and !std.fs.path.isSep(path[end])) end += 1;
+        }
     }
 
     pub const CreateFileError = os.fs.FileCreateError || Cancelable;
@@ -1280,82 +1420,153 @@ pub const File = struct {
         op.* = ev.FileSyncRange.init(self.fd, offset, len, flags);
     }
 
-    /// Read from file into a single slice.
+    /// Read into `buffer` at `offset`. Returns the number of bytes read; 0
+    /// means end of file.
     pub fn read(self: File, buffer: []u8, offset: u64) ReadError!usize {
         var storage: [1]os.iovec = undefined;
-        return self.readBuf(.fromSlice(buffer, &storage), offset);
+        return readAt(self, .fromSlice(buffer, &storage), offset);
     }
 
-    /// Write to file from a single slice.
-    pub fn write(self: File, data: []const u8, offset: u64) WriteError!usize {
-        var storage: [1]os.iovec_const = undefined;
-        return self.writeBuf(.fromSlice(data, &storage), offset);
-    }
-
-    /// Read from file into multiple slices (vectored read).
+    /// Read into multiple slices at `offset` (vectored read).
     pub fn readVec(self: File, slices: []const []u8, offset: u64) ReadError!usize {
         var storage: [max_vecs]os.iovec = undefined;
-        return self.readBuf(.fromSlices(slices, &storage), offset);
+        return readAt(self, .fromSlices(slices, &storage), offset);
     }
 
-    /// Write to file from multiple slices (vectored write).
+    /// Write `data` at `offset`. Returns the number of bytes written.
+    pub fn write(self: File, data: []const u8, offset: u64) WriteError!usize {
+        var storage: [1]os.iovec_const = undefined;
+        return writeAt(self, .fromSlice(data, &storage), offset);
+    }
+
+    /// Write multiple slices at `offset` (vectored write).
     pub fn writeVec(self: File, slices: []const []const u8, offset: u64) WriteError!usize {
         var storage: [max_vecs]os.iovec_const = undefined;
-        return self.writeBuf(.fromSlices(slices, &storage), offset);
+        return writeAt(self, .fromSlices(slices, &storage), offset);
     }
 
-    /// Read from file using ReadBuf (vectored read).
-    pub fn readBuf(self: File, buf: ev.ReadBuf, offset: u64) ReadError!usize {
-        var op: ev.FileRead = undefined;
-        self.prepRead(&op, buf, offset);
-        try waitForIo(&op.c);
-        return try op.getResult();
+    /// Read into `buffer` at the current file position, advancing it. Works on
+    /// pipes, sockets and terminals. Returns the number of bytes read; 0 means
+    /// end of file.
+    pub fn readStreaming(self: File, buffer: []u8) ReadError!usize {
+        var storage: [1]os.iovec = undefined;
+        return readStreamingBuf(self, .fromSlice(buffer, &storage));
     }
 
-    pub const ReadStreamingError = os.fs.FileReadError || Cancelable;
-    pub const ReadStreamingTimeoutError = ReadStreamingError || Timeoutable;
-
-    /// Read from file at its current position (streaming), no timeout.
-    pub fn readStreaming(self: File, buf: ev.ReadBuf) ReadStreamingError!usize {
-        var op: ev.FileReadStreaming = undefined;
-        self.prepReadStreaming(&op, buf);
-        try waitForIo(&op.c);
-        return try op.getResult();
+    /// Read into multiple slices at the current file position (vectored read).
+    pub fn readStreamingVec(self: File, slices: []const []u8) ReadError!usize {
+        var storage: [max_vecs]os.iovec = undefined;
+        return readStreamingBuf(self, .fromSlices(slices, &storage));
     }
 
-    /// Read from file at its current position (streaming), with timeout.
-    pub fn readStreamingTimeout(self: File, buf: ev.ReadBuf, timeout: Timeout) ReadStreamingTimeoutError!usize {
-        var op: ev.FileReadStreaming = undefined;
-        self.prepReadStreaming(&op, buf);
-        try timedWaitForIo(&op.c, timeout);
-        return try op.getResult();
+    /// Write `data` at the current file position, advancing it. Returns the
+    /// number of bytes written.
+    pub fn writeStreaming(self: File, data: []const u8) WriteError!usize {
+        var storage: [1]os.iovec_const = undefined;
+        return writeStreamingBuf(self, .fromSlice(data, &storage));
     }
 
-    /// Write to file using WriteBuf (vectored write).
-    pub fn writeBuf(self: File, buf: ev.WriteBuf, offset: u64) WriteError!usize {
-        var op: ev.FileWrite = undefined;
-        self.prepWrite(&op, buf, offset);
-        try waitForIo(&op.c);
-        return try op.getResult();
+    /// Write multiple slices at the current file position (vectored write).
+    pub fn writeStreamingVec(self: File, slices: []const []const u8) WriteError!usize {
+        var storage: [max_vecs]os.iovec_const = undefined;
+        return writeStreamingBuf(self, .fromSlices(slices, &storage));
     }
 
-    pub const WriteStreamingError = os.fs.FileWriteError || Cancelable;
-    pub const WriteStreamingTimeoutError = WriteStreamingError || Timeoutable;
-
-    /// Write to file at its current position (streaming), no timeout.
-    pub fn writeStreaming(self: File, buf: ev.WriteBuf) WriteStreamingError!usize {
-        var op: ev.FileWriteStreaming = undefined;
-        self.prepWriteStreaming(&op, buf);
-        try waitForIo(&op.c);
-        return try op.getResult();
+    /// Write all of `data` at `offset`, looping over short writes.
+    pub fn writeAll(self: File, data: []const u8, offset: u64) WriteError!void {
+        var written: usize = 0;
+        while (written < data.len) {
+            written += try self.write(data[written..], offset + written);
+        }
     }
 
-    /// Write to file at its current position (streaming), with timeout.
-    pub fn writeStreamingTimeout(self: File, buf: ev.WriteBuf, timeout: Timeout) WriteStreamingTimeoutError!usize {
-        var op: ev.FileWriteStreaming = undefined;
-        self.prepWriteStreaming(&op, buf);
-        try timedWaitForIo(&op.c, timeout);
-        return try op.getResult();
+    /// Write all of `data` at the current file position, looping over short
+    /// writes.
+    pub fn writeStreamingAll(self: File, data: []const u8) WriteError!void {
+        var written: usize = 0;
+        while (written < data.len) {
+            written += try self.writeStreaming(data[written..]);
+        }
+    }
+
+    pub const SeekError = os.fs.FileSeekError;
+
+    /// Set the file position used by `readStreaming`/`writeStreaming` to
+    /// `offset` bytes from the start of the file.
+    pub fn seekTo(self: File, offset: u64) SeekError!void {
+        return os.fs.fileSeekTo(self.fd, offset);
+    }
+
+    /// Move the file position by `offset` bytes, relative to where it is now.
+    pub fn seekBy(self: File, offset: i64) SeekError!void {
+        return os.fs.fileSeekBy(self.fd, offset);
+    }
+
+    /// Return the current file position.
+    pub fn getPos(self: File) SeekError!u64 {
+        return os.fs.fileGetPos(self.fd);
+    }
+
+    /// Whether this file is a terminal.
+    pub fn isTty(self: File) bool {
+        return os.fs.isTty(self.fd);
+    }
+
+    /// Advisory whole-file lock kind.
+    pub const Lock = enum { shared, exclusive };
+
+    pub const TryLockError = error{ SystemResources, FileLocksUnsupported, Unexpected };
+    pub const LockError = TryLockError || Cancelable;
+
+    /// Take an advisory lock on the whole file, waiting until it is
+    /// available. Waiting polls `tryLock` with a backoff (10ms growing to
+    /// 500ms), because a blocking flock/LockFileEx would stall the executor.
+    pub fn lock(self: File, kind: Lock) LockError!void {
+        var backoff_ms: u64 = 10;
+        while (true) {
+            if (try self.tryLock(kind)) return;
+            try runtime_mod.sleep(.fromMilliseconds(backoff_ms));
+            backoff_ms = @min(backoff_ms * 13 / 10, 500);
+        }
+    }
+
+    /// Try to take an advisory lock on the whole file. Returns false if
+    /// another holder's lock conflicts.
+    pub fn tryLock(self: File, kind: Lock) TryLockError!bool {
+        const op: os.fs.FileLockOp = switch (kind) {
+            .shared => .shared,
+            .exclusive => .exclusive,
+        };
+        while (true) {
+            os.fs.fileLock(self.fd, op, .non_blocking) catch |err| switch (err) {
+                error.Interrupted => continue,
+                error.WouldBlock => return false,
+                else => |e| return e,
+            };
+            return true;
+        }
+    }
+
+    /// Release a lock taken with `lock` or `tryLock`.
+    pub fn unlock(self: File) void {
+        while (true) {
+            os.fs.fileLock(self.fd, .unlock, .blocking) catch |err| switch (err) {
+                error.Interrupted, error.WouldBlock => continue,
+                else => {},
+            };
+            return;
+        }
+    }
+
+    /// Turn a held exclusive lock into a shared one.
+    pub fn downgradeLock(self: File) TryLockError!void {
+        while (true) {
+            os.fs.fileLockDowngrade(self.fd) catch |err| switch (err) {
+                error.Interrupted, error.WouldBlock => continue,
+                else => |e| return e,
+            };
+            return;
+        }
     }
 
     pub fn close(self: File) void {
@@ -1481,6 +1692,49 @@ pub fn resolveMode(file: File) File.Mode {
 /// File reader that implements std.Io.Reader interface.
 /// Dispatches between positional I/O (regular files) and streaming I/O
 /// (pipes, sockets, ttys) based on the File's mode.
+fn readAt(file: File, buf: ev.ReadBuf, offset: u64) File.ReadError!usize {
+    var op: ev.FileRead = undefined;
+    file.prepRead(&op, buf, offset);
+    try waitForIo(&op.c);
+    return try op.getResult();
+}
+
+fn writeAt(file: File, buf: ev.WriteBuf, offset: u64) File.WriteError!usize {
+    var op: ev.FileWrite = undefined;
+    file.prepWrite(&op, buf, offset);
+    try waitForIo(&op.c);
+    return try op.getResult();
+}
+
+fn readStreamingBuf(file: File, buf: ev.ReadBuf) File.ReadError!usize {
+    var op: ev.FileReadStreaming = undefined;
+    file.prepReadStreaming(&op, buf);
+    try waitForIo(&op.c);
+    return try op.getResult();
+}
+
+fn writeStreamingBuf(file: File, buf: ev.WriteBuf) File.WriteError!usize {
+    var op: ev.FileWriteStreaming = undefined;
+    file.prepWriteStreaming(&op, buf);
+    try waitForIo(&op.c);
+    return try op.getResult();
+}
+
+// Timed variants for FileReader/FileWriter, which carry a timeout.
+fn readStreamingTimeout(file: File, buf: ev.ReadBuf, timeout: Timeout) (File.ReadError || Timeoutable)!usize {
+    var op: ev.FileReadStreaming = undefined;
+    file.prepReadStreaming(&op, buf);
+    try timedWaitForIo(&op.c, timeout);
+    return try op.getResult();
+}
+
+fn writeStreamingTimeout(file: File, buf: ev.WriteBuf, timeout: Timeout) (File.WriteError || Timeoutable)!usize {
+    var op: ev.FileWriteStreaming = undefined;
+    file.prepWriteStreaming(&op, buf);
+    try timedWaitForIo(&op.c, timeout);
+    return try op.getResult();
+}
+
 pub const FileReader = struct {
     pub const Error = os.fs.FileReadError || Cancelable || Timeoutable;
 
@@ -1546,7 +1800,7 @@ pub const FileReader = struct {
             .streaming => {
                 const dest = limit.slice(try w.writableSliceGreedy(1));
                 var storage: [1]os.iovec = undefined;
-                const n = r.file.readStreamingTimeout(ev.ReadBuf.fromSlice(dest, &storage), r.timeout) catch |err| {
+                const n = readStreamingTimeout(r.file, ev.ReadBuf.fromSlice(dest, &storage), r.timeout) catch |err| {
                     r.err = err;
                     return error.ReadFailed;
                 };
@@ -1597,7 +1851,7 @@ pub const FileReader = struct {
                 while (remaining > 0) {
                     var storage: [1]os.iovec = undefined;
                     const to_read = @min(remaining, trash.len);
-                    const n = r.file.readStreamingTimeout(ev.ReadBuf.fromSlice(trash[0..to_read], &storage), r.timeout) catch |err| {
+                    const n = readStreamingTimeout(r.file, ev.ReadBuf.fromSlice(trash[0..to_read], &storage), r.timeout) catch |err| {
                         r.err = err;
                         return error.ReadFailed;
                     };
@@ -1647,7 +1901,7 @@ pub const FileReader = struct {
             },
             .streaming => {
                 const buf = ev.ReadBuf{ .iovecs = iovec_storage[0..dest_n] };
-                const n = r.file.readStreamingTimeout(buf, r.timeout) catch |err| {
+                const n = readStreamingTimeout(r.file, buf, r.timeout) catch |err| {
                     r.err = err;
                     return error.ReadFailed;
                 };
@@ -1733,7 +1987,7 @@ pub const FileWriter = struct {
             .streaming => {
                 var storage: [max_vecs]os.iovec_const = undefined;
                 const write_buf = ev.WriteBuf.fromSlices(slices[0..buf_len], &storage);
-                const n = w.file.writeStreamingTimeout(write_buf, w.timeout) catch |err| {
+                const n = writeStreamingTimeout(w.file, write_buf, w.timeout) catch |err| {
                     w.err = err;
                     return error.WriteFailed;
                 };
@@ -1777,7 +2031,7 @@ pub const FileWriter = struct {
                 },
                 .streaming => {
                     var storage: [1]os.iovec_const = undefined;
-                    const n = w.file.writeStreamingTimeout(ev.WriteBuf.fromSlice(buffered, &storage), w.timeout) catch |err| {
+                    const n = writeStreamingTimeout(w.file, ev.WriteBuf.fromSlice(buffered, &storage), w.timeout) catch |err| {
                         w.err = err;
                         return error.WriteFailed;
                     };
@@ -1864,6 +2118,18 @@ test {
     _ = createDir;
     _ = createFile;
     _ = createPipe;
+    _ = readFileAlloc;
+    _ = readFileBuf;
+    _ = writeFile;
+    _ = createDirPath;
+    _ = renamePreserve;
+    _ = readLink;
+    _ = symLink;
+    _ = hardLink;
+    _ = realPath;
+    _ = setFilePermissions;
+    _ = setFileOwner;
+    _ = setFileTimestamps;
     _ = stdin;
     _ = stdout;
     _ = stderr;
@@ -1981,9 +2247,8 @@ test "File: streaming changes caller-owned descriptor flags only for epoll" {
     try std.testing.expectEqual(.SUCCESS, os.posix.errno(flags_before));
     try std.testing.expect(flags_before & nonblocking == 0);
 
-    var iovecs: [1]os.iovec_const = undefined;
     const file = File.fromFd(fds[1]);
-    try std.testing.expectEqual(1, try file.writeStreaming(ev.WriteBuf.fromSlice("x", &iovecs)));
+    try std.testing.expectEqual(1, try file.writeStreaming("x"));
 
     const flags_after = os.posix.system.fcntl(fds[1], os.posix.system.F.GETFL, @as(c_int, 0));
     try std.testing.expectEqual(.SUCCESS, os.posix.errno(flags_after));
@@ -2225,6 +2490,168 @@ test "File: stdReader and stdWriter round-trip" {
     var result: [32]u8 = undefined;
     const n = try reader.interface.readSliceShort(&result);
     try std.testing.expectEqualStrings("hello std.Io", result[0..n]);
+}
+
+test "File: seekTo, seekBy and getPos move the streaming position" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const file = try t.dir.createFile("seek.txt", .{ .read = true });
+    defer file.close();
+
+    try file.writeStreamingAll("hello world");
+    try std.testing.expectEqual(11, try file.getPos());
+
+    try file.seekTo(6);
+    try std.testing.expectEqual(6, try file.getPos());
+    var buf: [5]u8 = undefined;
+    try std.testing.expectEqual(5, try file.readStreaming(&buf));
+    try std.testing.expectEqualStrings("world", &buf);
+
+    try file.seekBy(-11);
+    try std.testing.expectEqual(0, try file.getPos());
+    try std.testing.expectEqual(5, try file.readStreaming(&buf));
+    try std.testing.expectEqualStrings("hello", &buf);
+}
+
+test "File: seeking a pipe fails with Unseekable" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const pipe = try createPipe();
+    defer pipe.close();
+    try std.testing.expectError(error.Unseekable, pipe.read.seekTo(0));
+    try std.testing.expectError(error.Unseekable, pipe.read.getPos());
+}
+
+test "File: writeAll and writeStreamingAll" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const file = try t.dir.createFile("write_all.txt", .{ .read = true });
+    defer file.close();
+
+    try file.writeStreamingAll("abc");
+    try file.writeStreamingAll("def");
+    try file.writeAll("XY", 1);
+
+    var buf: [6]u8 = undefined;
+    try std.testing.expectEqual(6, try file.read(&buf, 0));
+    try std.testing.expectEqualStrings("aXYdef", &buf);
+}
+
+test "File: isTty is false for a regular file" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const file = try t.dir.createFile("tty.txt", .{});
+    defer file.close();
+    try std.testing.expect(!file.isTty());
+}
+
+test "File: tryLock conflicts between separate opens" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const a = try t.dir.createFile("lock.txt", .{});
+    defer a.close();
+    const b = try t.dir.openFile("lock.txt", .{});
+    defer b.close();
+
+    try std.testing.expect(try a.tryLock(.exclusive));
+    try std.testing.expect(!try b.tryLock(.shared));
+    try std.testing.expect(!try b.tryLock(.exclusive));
+
+    // A shared lock admits other shared holders, but not an exclusive one.
+    try a.downgradeLock();
+    try std.testing.expect(try b.tryLock(.shared));
+    b.unlock();
+
+    a.unlock();
+    try std.testing.expect(try b.tryLock(.exclusive));
+    b.unlock();
+}
+
+test "File: lock waits until the holder unlocks" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    const holder = try t.dir.createFile("lock_wait.txt", .{});
+    defer holder.close();
+    const waiter_file = try t.dir.openFile("lock_wait.txt", .{});
+    defer waiter_file.close();
+
+    try holder.lock(.exclusive);
+
+    const worker = struct {
+        fn call(file: File, acquired: *std.atomic.Value(bool), result: *(File.LockError!void)) void {
+            result.* = file.lock(.exclusive);
+            acquired.store(true, .release);
+        }
+    };
+
+    var acquired: std.atomic.Value(bool) = .init(false);
+    var result: File.LockError!void = {};
+    var handle = try t.rt.spawn(worker.call, .{ waiter_file, &acquired, &result });
+
+    try t.rt.sleep(.fromMilliseconds(50));
+    try std.testing.expect(!acquired.load(.acquire));
+
+    holder.unlock();
+    handle.join();
+    try result;
+    try std.testing.expect(acquired.load(.acquire));
+    waiter_file.unlock();
+}
+
+test "Dir: createDirPath" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    try t.dir.createDirPath("a/b/c", 0o755);
+    try std.testing.expectEqual(.directory, (try t.dir.statPath("a/b/c")).kind);
+
+    // Already there, including with a trailing separator.
+    try t.dir.createDirPath("a/b/c", 0o755);
+    try t.dir.createDirPath("a/b/", 0o755);
+
+    // Extends an existing prefix.
+    try t.dir.createDirPath("a/b/d/e", 0o755);
+    try std.testing.expectEqual(.directory, (try t.dir.statPath("a/b/d/e")).kind);
+
+    // A file in the way.
+    try t.dir.writeFile("a/file", "");
+    try std.testing.expectError(error.NotDir, t.dir.createDirPath("a/file", 0o755));
+    try std.testing.expectError(error.NotDir, t.dir.createDirPath("a/file/x", 0o755));
+}
+
+test "Dir: writeFile, readFileAlloc and readFileBuf" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    try t.dir.writeFile("data.txt", "a longer first version that gets truncated");
+    try t.dir.writeFile("data.txt", "hello world");
+    try t.dir.writeFile("empty.txt", "");
+
+    const content = try t.dir.readFileAlloc("data.txt", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(content);
+    try std.testing.expectEqualStrings("hello world", content);
+
+    try std.testing.expectError(error.StreamTooLong, t.dir.readFileAlloc("data.txt", std.testing.allocator, .limited(5)));
+
+    const empty = try t.dir.readFileAlloc("empty.txt", std.testing.allocator, .unlimited);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqual(0, empty.len);
+
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("hello world", try t.dir.readFileBuf("data.txt", &buf));
+    var exact: [11]u8 = undefined;
+    try std.testing.expectEqualStrings("hello world", try t.dir.readFileBuf("data.txt", &exact));
+    var small: [10]u8 = undefined;
+    try std.testing.expectError(error.StreamTooLong, t.dir.readFileBuf("data.txt", &small));
+    try std.testing.expectEqual(0, (try t.dir.readFileBuf("empty.txt", &.{})).len);
+
+    try std.testing.expectError(error.FileNotFound, t.dir.readFileBuf("missing.txt", &buf));
 }
 
 test "Dir: setPermissions" {
@@ -2828,11 +3255,10 @@ test "File: canceling a blocking read of a synchronous Windows pipe interrupts t
     defer rt.deinit();
 
     const reader = struct {
-        fn call(handle: Handle, result: *(File.ReadStreamingError!usize)) void {
+        fn call(handle: Handle, result: *(File.ReadError!usize)) void {
             const file: File = .{ .fd = handle, .streaming_route = .thread_pool, .preferred_mode = .streaming };
             var buf: [16]u8 = undefined;
-            var storage: [1]os.iovec = undefined;
-            result.* = file.readStreaming(.fromSlice(&buf, &storage));
+            result.* = file.readStreaming(&buf);
         }
     };
 
@@ -2856,7 +3282,7 @@ test "File: canceling a blocking read of a synchronous Windows pipe interrupts t
     var watchdog: Watchdog = .{ .write_end = write_end };
     const watchdog_thread = try std.Thread.spawn(.{}, Watchdog.run, .{&watchdog});
 
-    var result: File.ReadStreamingError!usize = 0;
+    var result: File.ReadError!usize = 0;
     var handle = try rt.spawn(reader.call, .{ read_end, &result });
 
     // Let the worker reach the blocking read, then cancel. The loop resends the
@@ -2892,7 +3318,7 @@ test "Dir: canceling a blocking open interrupts the worker" {
 
     const worker = struct {
         fn call(p: []const u8, result: *(Dir.OpenFileError!void)) void {
-            if (openFile(p)) |file| {
+            if (openFile(p, .{})) |file| {
                 file.close();
                 result.* = {};
             } else |err| {
