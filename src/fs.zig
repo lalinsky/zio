@@ -314,9 +314,16 @@ pub const Dir = struct {
         try file.writeAll(data, 0);
     }
 
-    // The readers in readFile* never set a timeout.
+    // The readers and writers in readFile* and copyFile never set a timeout.
     fn readerError(r: *const FileReader) File.ReadError {
         return switch (r.err.?) {
+            error.Timeout => unreachable,
+            else => |e| e,
+        };
+    }
+
+    fn writerError(w: *const FileWriter) File.WriteError {
+        return switch (w.err.?) {
             error.Timeout => unreachable,
             else => |e| e,
         };
@@ -401,10 +408,13 @@ pub const Dir = struct {
         /// Replace a file already at the destination. When false, fail with
         /// `error.PathAlreadyExists` instead.
         replace: bool = true,
+        /// Make the copy durable before it is moved into place, so a failed
+        /// flush leaves the destination untouched.
+        sync: bool = false,
     };
 
     pub const CopyFileError = OpenFileError || StatError || CreateAtomicFileError ||
-        File.SetPermissionsError || File.ReadError || File.WriteError ||
+        File.SetPermissionsError || File.ReadError || File.WriteError || File.SyncError ||
         AtomicFile.ReplaceError || AtomicFile.LinkError;
 
     /// Copy the contents of `src_path` to `dest_path` in `dest_dir`. The copy
@@ -420,33 +430,24 @@ pub const Dir = struct {
         defer atomic_file.deinit();
         const dest = atomic_file.file;
 
+        var src_reader = src.reader(&.{});
+        var buffer: [32 * 1024]u8 = undefined;
+        var dest_writer = dest.writer(&buffer);
+        _ = src_reader.interface.streamRemaining(&dest_writer.interface) catch |err| switch (err) {
+            error.ReadFailed => return readerError(&src_reader),
+            error.WriteFailed => return writerError(&dest_writer),
+        };
+        dest_writer.interface.flush() catch return writerError(&dest_writer);
+
         // The create mode is subject to the umask; set it explicitly so a
-        // copied mode comes through intact.
+        // copied mode comes through intact. This comes after the writes,
+        // because writing clears the setuid and setgid bits.
         if (options.mode == null and builtin.os.tag != .windows) {
             try dest.setPermissions(mode);
         }
 
-        var buffer: [32 * 1024]u8 = undefined;
-        var iovec_storage: [1]os.iovec = undefined;
-        var streaming = resolveMode(src) == .streaming;
-        var offset: u64 = 0;
-        while (true) {
-            const n = if (streaming)
-                try src.readStreaming(.fromSlice(&buffer, &iovec_storage))
-            else
-                src.read(&buffer, offset) catch |err| switch (err) {
-                    error.Unseekable => {
-                        streaming = true;
-                        continue;
-                    },
-                    else => |e| return e,
-                };
-            if (n == 0) break;
-            var written: usize = 0;
-            while (written < n) {
-                written += try dest.write(buffer[written..n], offset + written);
-            }
-            offset += n;
+        if (options.sync) {
+            try dest.sync(.{});
         }
 
         if (options.replace) {
@@ -2767,6 +2768,10 @@ test "Dir: copyFile" {
         try std.testing.expectEqualSlices(u8, &data, check[0..off]);
     }
 
+    // With `sync`, the copy is flushed before it is moved into place.
+    try t.dir.copyFile("src.bin", t.dir, "synced.bin", .{ .sync = true });
+    try std.testing.expectEqual(data.len, (try t.dir.statPath("synced.bin")).size);
+
     // An empty source.
     {
         const file = try t.dir.createFile("empty", .{});
@@ -2807,6 +2812,17 @@ test "Dir: copyFile permissions" {
 
     try t.dir.copyFile("src", t.dir, "explicit", .{ .mode = 0o600 });
     try std.testing.expectEqual(0o600, (try t.dir.statPath("explicit")).mode & 0o7777);
+
+    // Writing to a file clears its setuid and setgid bits, so they only
+    // survive a non-empty copy if they are set after the data.
+    {
+        const file = try t.dir.createFile("suid", .{});
+        defer file.close();
+        try file.writeAll("data", 0);
+        try file.setPermissions(0o6755);
+    }
+    try t.dir.copyFile("suid", t.dir, "suid_copy", .{});
+    try std.testing.expectEqual(0o6755, (try t.dir.statPath("suid_copy")).mode & 0o7777);
 }
 
 test "Dir: setPermissions" {
