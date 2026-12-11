@@ -1631,9 +1631,10 @@ pub fn fileSyncRange(fd: fd_t, offset: u64, len: u64, flags: FileSyncRangeFlags)
 /// Move the file position by `offset` bytes, relative to the current position.
 pub fn fileSeekBy(fd: fd_t, offset: i64) FileSeekError!void {
     if (builtin.os.tag == .windows) {
-        return seekWindows(fd, offset, w.FILE_CURRENT);
+        _ = try seekWindows(fd, offset, w.FILE_CURRENT);
+        return;
     }
-    return seekPosix(fd, offset, posix.system.SEEK.CUR);
+    _ = try seekPosix(fd, offset, posix.system.SEEK.CUR);
 }
 
 /// Set the file position to `offset` bytes from the start of the file.
@@ -1642,18 +1643,29 @@ pub fn fileSeekTo(fd: fd_t, offset: u64) FileSeekError!void {
     // no representation to seek to.
     const signed = std.math.cast(i64, offset) orelse return error.Unseekable;
     if (builtin.os.tag == .windows) {
-        return seekWindows(fd, signed, w.FILE_BEGIN);
+        _ = try seekWindows(fd, signed, w.FILE_BEGIN);
+        return;
     }
-    return seekPosix(fd, signed, posix.system.SEEK.SET);
+    _ = try seekPosix(fd, signed, posix.system.SEEK.SET);
 }
 
-fn seekWindows(handle: fd_t, offset: i64, move_method: w.DWORD) FileSeekError!void {
-    if (w.SetFilePointerEx(handle, offset, null, move_method) == w.FALSE) {
+/// Return the current file position.
+pub fn fileGetPos(fd: fd_t) FileSeekError!u64 {
+    if (builtin.os.tag == .windows) {
+        return seekWindows(fd, 0, w.FILE_CURRENT);
+    }
+    return seekPosix(fd, 0, posix.system.SEEK.CUR);
+}
+
+fn seekWindows(handle: fd_t, offset: i64, move_method: w.DWORD) FileSeekError!u64 {
+    var new_pos: w.LARGE_INTEGER = undefined;
+    if (w.SetFilePointerEx(handle, offset, &new_pos, move_method) == w.FALSE) {
         return errnoToFileSeekError(w.GetLastError());
     }
+    return @intCast(new_pos);
 }
 
-fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!void {
+fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!u64 {
     // `off_t` is narrower than 64 bits on some platforms; an offset that does
     // not fit is one the file cannot be positioned at.
     const off = std.math.cast(posix.off_t, offset) orelse return error.Unseekable;
@@ -1661,9 +1673,10 @@ fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!void {
     const sc = try syscall_cancel.Syscall.begin();
     defer sc.finish();
     while (true) {
-        const rc = posix.sys.lseek(fd, off, whence, null);
+        var new_pos: u64 = undefined;
+        const rc = posix.sys.lseek(fd, off, whence, &new_pos);
         switch (posix.errno(rc)) {
-            .SUCCESS => return,
+            .SUCCESS => return new_pos,
             .INTR => {
                 try sc.checkCancel();
                 continue;

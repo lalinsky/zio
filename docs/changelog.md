@@ -10,7 +10,34 @@ All notable changes to this project will be documented in this file.
   can now return `error.Interrupted`, so exhaustive switches on their errors need a case
   for it. It is returned only after `CompletionQueue.interrupt` is called.
 
+- `File.readStreaming` and `File.writeStreaming` now take a plain slice instead of
+  `ev.ReadBuf`/`ev.WriteBuf`. `File.readBuf`, `File.writeBuf`, `File.readStreamingTimeout`,
+  `File.writeStreamingTimeout` and the `ReadStreamingError`/`WriteStreamingError` sets are
+  gone. Use `File.ReadError`/`File.WriteError`, the new vectored variants, or the
+  `prep*` functions to build an `ev` operation directly. `File.Reader` and `File.Writer`
+  still support `setTimeout`.
+
+- `zio.fs.openFile` and `zio.fs.openDir` now take flags, like their `Dir` counterparts.
+
 ### Added
+
+- Added `File.readStreamingVec` and `File.writeStreamingVec`, plus `File.writeAll` and
+  `File.writeStreamingAll`, which loop over short writes.
+
+- Added `File.seekTo`, `File.seekBy` and `File.getPos` for the position used by the
+  streaming reads and writes, and `File.isTty`.
+
+- Added advisory file locking: `File.lock`, `File.tryLock`, `File.unlock` and
+  `File.downgradeLock`. `lock` waits by polling with a backoff, so it does not block the
+  executor. The `std.Io` adapter now uses these.
+
+- Added `Dir.readFileAlloc`, `Dir.readFileBuf`, `Dir.writeFile` and `Dir.createDirPath`
+  (`mkdir -p`).
+
+- Added cwd-relative `zio.fs` functions for the `Dir` path operations that lacked one:
+  `readFileAlloc`, `readFileBuf`, `writeFile`, `createDirPath`, `renamePreserve`,
+  `readLink`, `symLink`, `hardLink`, `realPath` (for `Dir.realPathFile`),
+  `setFilePermissions`, `setFileOwner` and `setFileTimestamps`.
 
 - On Windows, `SignalKind` now has `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_logoff` and
   `ctrl_shutdown`, with `interrupt` and `terminate` kept as aliases.

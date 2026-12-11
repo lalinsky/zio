@@ -1843,53 +1843,32 @@ fn fileSetTimestampsImpl(_: ?*anyopaque, file: Io.File, options: Io.File.SetTime
 }
 
 fn fileLockImpl(_: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!void {
-    if (lock == .none) {
-        fileUnlockImpl(null, file);
-        return;
-    }
-
-    var backoff_ms: u64 = 10;
-    while (true) {
-        if (try fileTryLockImpl(null, file, lock)) return;
-        try runtime_mod.sleep(.fromMilliseconds(backoff_ms));
-        backoff_ms = @min(backoff_ms * 13 / 10, 500);
-    }
+    const f = zio_fs.File.fromFd(stdIoHandleToZio(file.handle));
+    return switch (lock) {
+        .none => f.unlock(),
+        .shared => f.lock(.shared),
+        .exclusive => f.lock(.exclusive),
+    };
 }
 
 fn fileTryLockImpl(_: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
-    const op: os_fs.FileLockOp = switch (lock) {
-        .none => .unlock,
-        .shared => .shared,
-        .exclusive => .exclusive,
+    const f = zio_fs.File.fromFd(stdIoHandleToZio(file.handle));
+    return switch (lock) {
+        .none => {
+            f.unlock();
+            return true;
+        },
+        .shared => f.tryLock(.shared),
+        .exclusive => f.tryLock(.exclusive),
     };
-    while (true) {
-        os_fs.fileLock(stdIoHandleToZio(file.handle), op, .non_blocking) catch |err| switch (err) {
-            error.Interrupted => continue,
-            error.WouldBlock => return false,
-            else => |e| return e,
-        };
-        return true;
-    }
 }
 
 fn fileUnlockImpl(_: ?*anyopaque, file: Io.File) void {
-    while (true) {
-        os_fs.fileLock(stdIoHandleToZio(file.handle), .unlock, .blocking) catch |err| switch (err) {
-            error.Interrupted, error.WouldBlock => continue,
-            else => {},
-        };
-        return;
-    }
+    zio_fs.File.fromFd(stdIoHandleToZio(file.handle)).unlock();
 }
 
 fn fileDowngradeLockImpl(_: ?*anyopaque, file: Io.File) Io.File.DowngradeLockError!void {
-    while (true) {
-        os_fs.fileLockDowngrade(stdIoHandleToZio(file.handle)) catch |err| switch (err) {
-            error.Interrupted, error.WouldBlock => continue,
-            else => return error.Unexpected,
-        };
-        return;
-    }
+    zio_fs.File.fromFd(stdIoHandleToZio(file.handle)).downgradeLock() catch return error.Unexpected;
 }
 
 fn fileRealPathImpl(_: ?*anyopaque, file: Io.File, out_buffer: []u8) Io.File.RealPathError!usize {
