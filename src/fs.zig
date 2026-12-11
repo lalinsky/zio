@@ -12,6 +12,7 @@ const getCurrentTask = @import("runtime.zig").getCurrentTask;
 const beginShield = @import("runtime.zig").beginShield;
 const endShield = @import("runtime.zig").endShield;
 const log = @import("common.zig").log;
+const unexpectedError = @import("os/base.zig").unexpectedError;
 const Cancelable = @import("common.zig").Cancelable;
 const Timeoutable = @import("common.zig").Timeoutable;
 const waitForIo = @import("common.zig").waitForIo;
@@ -1472,20 +1473,27 @@ pub const File = struct {
         return writeStreamingBuf(self, .fromSlices(slices, &storage));
     }
 
-    /// Write all of `data` at `offset`, looping over short writes.
+    /// Write all of `data` at `offset`, looping over short writes. A write
+    /// that makes no progress breaks the write contract and is reported as
+    /// `error.Unexpected` instead of being retried forever.
     pub fn writeAll(self: File, data: []const u8, offset: u64) WriteError!void {
         var written: usize = 0;
         while (written < data.len) {
-            written += try self.write(data[written..], offset + written);
+            const n = try self.write(data[written..], offset + written);
+            if (n == 0) return unexpectedError(error.ZeroByteWrite);
+            written += n;
         }
     }
 
     /// Write all of `data` at the current file position, looping over short
-    /// writes.
+    /// writes. A write that makes no progress is reported as
+    /// `error.Unexpected`, as in `writeAll`.
     pub fn writeStreamingAll(self: File, data: []const u8) WriteError!void {
         var written: usize = 0;
         while (written < data.len) {
-            written += try self.writeStreaming(data[written..]);
+            const n = try self.writeStreaming(data[written..]);
+            if (n == 0) return unexpectedError(error.ZeroByteWrite);
+            written += n;
         }
     }
 
@@ -1558,11 +1566,14 @@ pub const File = struct {
         }
     }
 
-    /// Turn a held exclusive lock into a shared one.
+    /// Turn a held exclusive lock into a shared one. The caller must hold an
+    /// exclusive lock: the conversion never conflicts with other holders
+    /// then, so a conflict is reported as `error.Unexpected`.
     pub fn downgradeLock(self: File) TryLockError!void {
         while (true) {
             os.fs.fileLockDowngrade(self.fd) catch |err| switch (err) {
-                error.Interrupted, error.WouldBlock => continue,
+                error.Interrupted => continue,
+                error.WouldBlock => |e| return unexpectedError(e),
                 else => |e| return e,
             };
             return;
@@ -2020,7 +2031,10 @@ pub const FileWriter = struct {
                             return error.WriteFailed;
                         },
                     };
-                    if (n == 0) return error.WriteFailed;
+                    if (n == 0) {
+                        w.err = unexpectedError(error.ZeroByteWrite);
+                        return error.WriteFailed;
+                    }
                     w.position += n;
                     if (n < buffered.len) {
                         std.mem.copyForwards(u8, io_writer.buffer, buffered[n..]);
@@ -2035,7 +2049,10 @@ pub const FileWriter = struct {
                         w.err = err;
                         return error.WriteFailed;
                     };
-                    if (n == 0) return error.WriteFailed;
+                    if (n == 0) {
+                        w.err = unexpectedError(error.ZeroByteWrite);
+                        return error.WriteFailed;
+                    }
                     if (n < buffered.len) {
                         std.mem.copyForwards(u8, io_writer.buffer, buffered[n..]);
                         io_writer.end -= n;
