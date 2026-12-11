@@ -402,8 +402,8 @@ pub const Dir = struct {
     }
 
     pub const CopyFileOptions = struct {
-        /// Permission bits for the new file. `null` copies them from the
-        /// source, unaffected by the umask.
+        /// Permission bits for the new file, unaffected by the umask. `null`
+        /// copies them from the source.
         mode: ?os.fs.mode_t = null,
         /// Replace a file already at the destination. When false, fail with
         /// `error.PathAlreadyExists` instead.
@@ -433,16 +433,21 @@ pub const Dir = struct {
         var src_reader = src.reader(&.{});
         var buffer: [32 * 1024]u8 = undefined;
         var dest_writer = dest.writer(&buffer);
-        _ = src_reader.interface.streamRemaining(&dest_writer.interface) catch |err| switch (err) {
-            error.ReadFailed => return readerError(&src_reader),
-            error.WriteFailed => return writerError(&dest_writer),
-        };
+        // `streamRemaining` would total the bytes in a `usize`, which
+        // overflows on 32-bit targets for copies of 4 GiB or more.
+        while (true) {
+            _ = src_reader.interface.stream(&dest_writer.interface, .unlimited) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => return readerError(&src_reader),
+                error.WriteFailed => return writerError(&dest_writer),
+            };
+        }
         dest_writer.interface.flush() catch return writerError(&dest_writer);
 
-        // The create mode is subject to the umask; set it explicitly so a
-        // copied mode comes through intact. This comes after the writes,
-        // because writing clears the setuid and setgid bits.
-        if (options.mode == null and builtin.os.tag != .windows) {
+        // The create mode is subject to the umask; set it explicitly so the
+        // mode comes through intact. This comes after the writes, because
+        // writing clears the setuid and setgid bits.
+        if (builtin.os.tag != .windows) {
             try dest.setPermissions(mode);
         }
 
@@ -2810,8 +2815,8 @@ test "Dir: copyFile permissions" {
     try t.dir.copyFile("src", t.dir, "copied", .{});
     try std.testing.expectEqual(0o767, (try t.dir.statPath("copied")).mode & 0o7777);
 
-    try t.dir.copyFile("src", t.dir, "explicit", .{ .mode = 0o600 });
-    try std.testing.expectEqual(0o600, (try t.dir.statPath("explicit")).mode & 0o7777);
+    try t.dir.copyFile("src", t.dir, "explicit", .{ .mode = 0o666 });
+    try std.testing.expectEqual(0o666, (try t.dir.statPath("explicit")).mode & 0o7777);
 
     // Writing to a file clears its setuid and setgid bits, so they only
     // survive a non-empty copy if they are set after the data.
@@ -2823,6 +2828,8 @@ test "Dir: copyFile permissions" {
     }
     try t.dir.copyFile("suid", t.dir, "suid_copy", .{});
     try std.testing.expectEqual(0o6755, (try t.dir.statPath("suid_copy")).mode & 0o7777);
+    try t.dir.copyFile("suid", t.dir, "suid_explicit", .{ .mode = 0o6711 });
+    try std.testing.expectEqual(0o6711, (try t.dir.statPath("suid_explicit")).mode & 0o7777);
 }
 
 test "Dir: setPermissions" {
