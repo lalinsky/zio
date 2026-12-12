@@ -137,6 +137,11 @@ pub fn createFile(path: []const u8, flags: os.fs.FileCreateFlags) Dir.CreateFile
     return cwd.createFile(path, flags);
 }
 
+pub fn copyFile(src_path: []const u8, dest_path: []const u8, options: Dir.CopyFileOptions) Dir.CopyFileError!void {
+    const cwd = Dir.cwd();
+    return cwd.copyFile(src_path, cwd, dest_path, options);
+}
+
 pub fn createAtomicFile(dest_path: []const u8, options: Dir.CreateAtomicFileOptions) Dir.CreateAtomicFileError!AtomicFile {
     const cwd = Dir.cwd();
     return cwd.createAtomicFile(dest_path, options);
@@ -309,9 +314,16 @@ pub const Dir = struct {
         try file.writeAll(data, 0);
     }
 
-    // The readers in readFile* never set a timeout.
+    // The readers and writers in readFile* and copyFile never set a timeout.
     fn readerError(r: *const FileReader) File.ReadError {
         return switch (r.err.?) {
+            error.Timeout => unreachable,
+            else => |e| e,
+        };
+    }
+
+    fn writerError(w: *const FileWriter) File.WriteError {
+        return switch (w.err.?) {
             error.Timeout => unreachable,
             else => |e| e,
         };
@@ -387,6 +399,67 @@ pub const Dir = struct {
             return atomicFileInit(std.Io.Dir.path.basename(dest_path), parent, true, options);
         }
         return atomicFileInit(dest_path, self, false, options);
+    }
+
+    pub const CopyFileOptions = struct {
+        /// Permission bits for the new file, unaffected by the umask. `null`
+        /// copies them from the source.
+        mode: ?os.fs.mode_t = null,
+        /// Replace a file already at the destination. When false, fail with
+        /// `error.PathAlreadyExists` instead.
+        replace: bool = true,
+        /// Make the copy durable before it is moved into place, so a failed
+        /// flush leaves the destination untouched.
+        sync: bool = false,
+    };
+
+    pub const CopyFileError = OpenFileError || StatError || CreateAtomicFileError ||
+        File.SetPermissionsError || File.ReadError || File.WriteError || File.SyncError ||
+        AtomicFile.ReplaceError || AtomicFile.LinkError;
+
+    /// Copy the contents of `src_path` to `dest_path` in `dest_dir`. The copy
+    /// is written to a temporary file next to the destination and renamed
+    /// into place, so readers never see a partial file.
+    pub fn copyFile(self: Dir, src_path: []const u8, dest_dir: Dir, dest_path: []const u8, options: CopyFileOptions) CopyFileError!void {
+        const src = try self.openFile(src_path, .{});
+        defer src.close();
+
+        const mode = options.mode orelse (try src.stat()).mode & 0o7777;
+
+        var atomic_file = try dest_dir.createAtomicFile(dest_path, .{ .mode = mode });
+        defer atomic_file.deinit();
+        const dest = atomic_file.file;
+
+        var src_reader = src.reader(&.{});
+        var buffer: [32 * 1024]u8 = undefined;
+        var dest_writer = dest.writer(&buffer);
+        // `streamRemaining` would total the bytes in a `usize`, which
+        // overflows on 32-bit targets for copies of 4 GiB or more.
+        while (true) {
+            _ = src_reader.interface.stream(&dest_writer.interface, .unlimited) catch |err| switch (err) {
+                error.EndOfStream => break,
+                error.ReadFailed => return readerError(&src_reader),
+                error.WriteFailed => return writerError(&dest_writer),
+            };
+        }
+        dest_writer.interface.flush() catch return writerError(&dest_writer);
+
+        // The create mode is subject to the umask; set it explicitly so the
+        // mode comes through intact. This comes after the writes, because
+        // writing clears the setuid and setgid bits.
+        if (builtin.os.tag != .windows) {
+            try dest.setPermissions(mode);
+        }
+
+        if (options.sync) {
+            try dest.sync(.{});
+        }
+
+        if (options.replace) {
+            try atomic_file.replace();
+        } else {
+            try atomic_file.link();
+        }
     }
 
     pub const CreateTempFileOptions = struct {
@@ -2147,6 +2220,7 @@ test {
     _ = setFilePermissions;
     _ = setFileOwner;
     _ = setFileTimestamps;
+    _ = copyFile;
     _ = stdin;
     _ = stdout;
     _ = stderr;
@@ -2669,6 +2743,93 @@ test "Dir: writeFile, readFileAlloc and readFileBuf" {
     try std.testing.expectEqual(0, (try t.dir.readFileBuf("empty.txt", &.{})).len);
 
     try std.testing.expectError(error.FileNotFound, t.dir.readFileBuf("missing.txt", &buf));
+}
+
+test "Dir: copyFile" {
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    // Bigger than the copy buffer, with a pattern that catches misplaced chunks.
+    var data: [100 * 1024 + 7]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 31 +% i / 251);
+    {
+        const file = try t.dir.createFile("src.bin", .{});
+        defer file.close();
+        var off: usize = 0;
+        while (off < data.len) off += try file.write(data[off..], off);
+    }
+
+    try t.dir.copyFile("src.bin", t.dir, "dst.bin", .{});
+    var check: [data.len + 1]u8 = undefined;
+    {
+        const file = try t.dir.openFile("dst.bin", .{});
+        defer file.close();
+        var off: usize = 0;
+        while (true) {
+            const n = try file.read(check[off..], off);
+            if (n == 0) break;
+            off += n;
+        }
+        try std.testing.expectEqualSlices(u8, &data, check[0..off]);
+    }
+
+    // With `sync`, the copy is flushed before it is moved into place.
+    try t.dir.copyFile("src.bin", t.dir, "synced.bin", .{ .sync = true });
+    try std.testing.expectEqual(data.len, (try t.dir.statPath("synced.bin")).size);
+
+    // An empty source.
+    {
+        const file = try t.dir.createFile("empty", .{});
+        file.close();
+    }
+    try t.dir.copyFile("empty", t.dir, "empty_copy", .{});
+    try std.testing.expectEqual(0, (try t.dir.statPath("empty_copy")).size);
+
+    // Replacing an existing destination, or refusing to.
+    try t.dir.copyFile("empty", t.dir, "dst.bin", .{});
+    try std.testing.expectEqual(0, (try t.dir.statPath("dst.bin")).size);
+    try std.testing.expectError(error.PathAlreadyExists, t.dir.copyFile("src.bin", t.dir, "dst.bin", .{ .replace = false }));
+    try std.testing.expectEqual(0, (try t.dir.statPath("dst.bin")).size);
+
+    // Into a subdirectory.
+    try t.dir.createDir("sub", 0o755);
+    try t.dir.copyFile("src.bin", t.dir, "sub/copy.bin", .{});
+    try std.testing.expectEqual(data.len, (try t.dir.statPath("sub/copy.bin")).size);
+
+    try std.testing.expectError(error.FileNotFound, t.dir.copyFile("missing", t.dir, "x", .{}));
+}
+
+test "Dir: copyFile permissions" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var t = try TestDirFixture.init();
+    defer t.deinit();
+
+    {
+        const file = try t.dir.createFile("src", .{});
+        defer file.close();
+        // Bits a typical 022 umask would strip.
+        try file.setPermissions(0o767);
+    }
+
+    try t.dir.copyFile("src", t.dir, "copied", .{});
+    try std.testing.expectEqual(0o767, (try t.dir.statPath("copied")).mode & 0o7777);
+
+    try t.dir.copyFile("src", t.dir, "explicit", .{ .mode = 0o666 });
+    try std.testing.expectEqual(0o666, (try t.dir.statPath("explicit")).mode & 0o7777);
+
+    // Writing to a file clears its setuid and setgid bits, so they only
+    // survive a non-empty copy if they are set after the data.
+    {
+        const file = try t.dir.createFile("suid", .{});
+        defer file.close();
+        try file.writeAll("data", 0);
+        try file.setPermissions(0o6755);
+    }
+    try t.dir.copyFile("suid", t.dir, "suid_copy", .{});
+    try std.testing.expectEqual(0o6755, (try t.dir.statPath("suid_copy")).mode & 0o7777);
+    try t.dir.copyFile("suid", t.dir, "suid_explicit", .{ .mode = 0o6711 });
+    try std.testing.expectEqual(0o6711, (try t.dir.statPath("suid_explicit")).mode & 0o7777);
 }
 
 test "Dir: setPermissions" {
