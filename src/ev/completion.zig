@@ -546,6 +546,9 @@ pub const Group = struct {
     }
 
     /// Add a completion to this group. Must be called before submitting the group.
+    /// Children are submitted in the reverse order they were added. In race mode,
+    /// a child that completes during its submission cancels the ones after it
+    /// before they start, so add the operation most likely to be ready last.
     pub fn add(self: *Group, c: *Completion) void {
         std.debug.assert(c.loadState().phase == .new);
         std.debug.assert(self.c.loadState().phase == .new); // Group must not be submitted yet

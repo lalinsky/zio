@@ -890,8 +890,10 @@ pub fn timedWaitForIoClock(c: *ev.Completion, timeout: Timeout, clock: Clock) (T
     var group = ev.Group.init(.race);
     var timer = ev.Timer.initClock(timeout, clock);
 
-    group.add(c);
+    // The operation is submitted first, so one that is ready at once
+    // completes without arming the timer.
     group.add(&timer.c);
+    group.add(c);
 
     waitForIo(&group.c) catch |err| {
         // Canceled before the group was submitted: the operation never ran.

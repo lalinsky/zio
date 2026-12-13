@@ -961,12 +961,30 @@ pub const Loop = struct {
                     group.c.setResult(.group, {});
                     self.state.markCompleted(&group.c);
                 } else {
-                    // Add all children to the loop
+                    // Add all children to the loop. Once a race child has
+                    // completed during its own submission, the race is
+                    // decided: the rest are canceled before they start, so a
+                    // timeout is never armed for an operation that is already
+                    // done. A child group cannot take a cancel before its
+                    // submission, so it is submitted and canceled by the race.
+                    //
+                    // The children not yet submitted hold the group open, so a
+                    // submitted child is still alive while `next` is non-null.
+                    // After the last one, the group can complete and free them.
+                    const race = group.race.load(.acquire);
+                    var decided = false;
                     var node = group.head;
                     while (node) |n| {
                         const next = n.next;
                         const c: *Completion = @fieldParentPtr("group", n);
+                        if (decided and c.op != .group) _ = c.requestCancel();
                         self.addInternal(c);
+                        if (race and !decided and next != null) {
+                            decided = switch (c.loadState().phase) {
+                                .completed, .dead => true,
+                                .new, .running => false,
+                            };
+                        }
                         node = next;
                     }
                 }

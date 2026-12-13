@@ -276,6 +276,31 @@ test "group: race mode first completer wins" {
     try group.getResult();
 }
 
+test "group: race child completed at submission keeps the rest from starting" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var ready: Async = .init();
+    ready.notify();
+    var group: Group = .init(.race);
+
+    // Submitted in reverse: `ready` first, then the timer.
+    group.add(&timer.c);
+    group.add(&ready.c);
+    loop.add(&group.c);
+
+    // The timer was never armed: it completed as canceled at submission.
+    try std.testing.expect(timer.c.loadState().phase != .running);
+    try std.testing.expectError(error.Canceled, timer.getResult());
+
+    try loop.run();
+
+    try ready.getResult();
+    try group.getResult();
+}
+
 test "group: race mode cancels siblings" {
     var loop: Loop = undefined;
     try loop.init(.{});
