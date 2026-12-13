@@ -935,6 +935,33 @@ pub const Loop = struct {
         self.addInternal(completion);
     }
 
+    /// Submit the children of a race group. Once a child has completed during
+    /// its own submission, the race is decided: the rest are canceled before
+    /// they start, instead of being submitted only to be canceled by the race.
+    /// A child group cannot take a cancel before its submission, so it is
+    /// submitted and canceled by the race.
+    ///
+    /// The children not yet submitted hold the group open, so a submitted
+    /// child is still alive while `next` is non-null. After the last one, the
+    /// group can complete and free them.
+    fn addRaceChildren(self: *Loop, group: *Group) void {
+        var decided = false;
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            if (decided and c.op != .group) _ = c.requestCancel();
+            self.addInternal(c);
+            if (!decided and next != null) {
+                decided = switch (c.loadState().phase) {
+                    .completed, .dead => true,
+                    .new, .running => false,
+                };
+            }
+            node = next;
+        }
+    }
+
     fn addInternal(self: *Loop, completion: *Completion) void {
         completion.setLoop(self);
         const old = completion.enterRunning();
@@ -960,31 +987,15 @@ pub const Loop = struct {
                     // Empty group - complete immediately
                     group.c.setResult(.group, {});
                     self.state.markCompleted(&group.c);
+                } else if (group.race.load(.monotonic)) {
+                    self.addRaceChildren(group);
                 } else {
-                    // Add all children to the loop. Once a race child has
-                    // completed during its own submission, the race is
-                    // decided: the rest are canceled before they start, so a
-                    // timeout is never armed for an operation that is already
-                    // done. A child group cannot take a cancel before its
-                    // submission, so it is submitted and canceled by the race.
-                    //
-                    // The children not yet submitted hold the group open, so a
-                    // submitted child is still alive while `next` is non-null.
-                    // After the last one, the group can complete and free them.
-                    const race = group.race.load(.acquire);
-                    var decided = false;
+                    // Add all children to the loop
                     var node = group.head;
                     while (node) |n| {
                         const next = n.next;
                         const c: *Completion = @fieldParentPtr("group", n);
-                        if (decided and c.op != .group) _ = c.requestCancel();
                         self.addInternal(c);
-                        if (race and !decided and next != null) {
-                            decided = switch (c.loadState().phase) {
-                                .completed, .dead => true,
-                                .new, .running => false,
-                            };
-                        }
                         node = next;
                     }
                 }
