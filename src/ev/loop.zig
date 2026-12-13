@@ -935,6 +935,17 @@ pub const Loop = struct {
         self.addInternal(completion);
     }
 
+    /// Submit the children of a gather group.
+    fn addGatherChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
     /// Submit the children of a race group. Once a child has completed during
     /// its own submission, the race is decided: the rest are canceled before
     /// they start, instead of being submitted only to be canceled by the race.
@@ -990,14 +1001,7 @@ pub const Loop = struct {
                 } else if (group.race.load(.monotonic)) {
                     self.addRaceChildren(group);
                 } else {
-                    // Add all children to the loop
-                    var node = group.head;
-                    while (node) |n| {
-                        const next = n.next;
-                        const c: *Completion = @fieldParentPtr("group", n);
-                        self.addInternal(c);
-                        node = next;
-                    }
+                    self.addGatherChildren(group);
                 }
                 return;
             },
