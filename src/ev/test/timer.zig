@@ -180,6 +180,29 @@ test "timer with explicit deadline" {
     std.log.info("deadline timer: expected=100ms, actual={f}", .{elapsed});
 }
 
+test "arming an absolute deadline keeps the scan snapshot" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const scan_tick = loop.state.tick;
+    const scan_now = loop.now();
+
+    var absolute: Timer = .init(.none);
+    loop.setTimer(&absolute, .{ .deadline = scan_now.addDuration(.fromSeconds(1)) });
+    try std.testing.expectEqual(scan_tick, loop.state.tick);
+    try std.testing.expectEqual(scan_now, loop.now());
+
+    try std.testing.expect(loop.rearmTimer(&absolute, .{ .deadline = scan_now.addDuration(.fromSeconds(2)) }));
+    try std.testing.expectEqual(scan_tick, loop.state.tick);
+    try std.testing.expect(loop.clearTimer(&absolute));
+
+    var relative: Timer = .init(.none);
+    loop.setTimer(&relative, .{ .duration = .fromSeconds(1) });
+    try std.testing.expect(loop.state.tick != scan_tick);
+    try std.testing.expect(loop.clearTimer(&relative));
+}
+
 /// How late a wall-clock timer may fire before the test calls it a failure. This
 /// is a latency budget, not a semantic bound: what the assertions mean is that
 /// the timer did not fire before its deadline and that it fired at all. Every

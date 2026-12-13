@@ -672,6 +672,17 @@ pub const Loop = struct {
         if (self.state.requestWake(LoopState.wake_async)) self.backend.wake(&self.state);
     }
 
+    /// Advance the scan before arming a relative timeout, so its deadline is
+    /// computed against a fresh `now` in its own clock (via `nowFor` in
+    /// `armTimer`). An absolute deadline does not read `now`, so it keeps the
+    /// scan snapshot; the next poll refreshes it before checking timers.
+    fn refreshNowFor(self: *Loop, timeout: Timeout) void {
+        switch (timeout) {
+            .duration => self.state.updateNow(),
+            .none, .deadline => {},
+        }
+    }
+
     /// Set or reset a timer with a new timeout (works immediately, no completion required)
     pub fn setTimer(self: *Loop, timer: *Timer, timeout: Timeout) void {
         self.state.lockTimers();
@@ -685,9 +696,7 @@ pub const Loop = struct {
         // markCompleted pending outside this lock); rearm from the callback
         // (or after it), never concurrently with the fire.
         std.debug.assert(!(st.phase == .running and timer.c.has_result));
-        // Advance the scan so this timer's deadline is computed against a fresh
-        // `now` in its own clock (via `nowFor` in `armTimer`).
-        self.state.updateNow();
+        self.refreshNowFor(timeout);
         timer.timeout = timeout;
         if (st.phase == .running) {
             self.state.disarmTimer(timer);
@@ -712,7 +721,7 @@ pub const Loop = struct {
         if (timer.c.getLoop() != self) return false;
         const st = timer.c.loadState();
         if (st.phase != .running or st.cancel_inflight or timer.c.has_result) return false;
-        self.state.updateNow();
+        self.refreshNowFor(timeout);
         timer.timeout = timeout;
         self.state.disarmTimer(timer);
         self.state.armTimer(timer);
