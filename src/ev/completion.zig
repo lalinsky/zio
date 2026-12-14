@@ -1648,6 +1648,14 @@ pub const FileReadStreaming = struct {
     }
 };
 
+/// A write at the handle's current position, for pipes, terminals and other
+/// streaming handles.
+///
+/// Writing to a pipe whose read end is closed raises `SIGPIPE`, which kills the
+/// process unless it is ignored or handled. `Runtime` installs a handler for as
+/// long as it exists; programs that use `ev.Loop` without a `Runtime` must
+/// ignore or handle `SIGPIPE` themselves. The write then fails with
+/// `error.BrokenPipe`.
 pub const FileWriteStreaming = struct {
     c: Completion,
     result_private_do_not_touch: usize = undefined,
