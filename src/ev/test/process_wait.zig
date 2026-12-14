@@ -106,7 +106,8 @@ test "ProcessWait: wait for child process killed by signal" {
 
 test "ProcessWait: cancel a wait, then wait again for the same process" {
     // The readiness backends only: canceling a process wait fails with
-    // Unexpected on io_uring, and the poll backend reaps the child anyway.
+    // Unexpected on io_uring (#989), and the poll backend reaps the child
+    // anyway (#990).
     if (backend != .kqueue and backend != .epoll) return error.SkipZigTest;
 
     var tp: ThreadPool = undefined;
