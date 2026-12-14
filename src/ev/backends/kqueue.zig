@@ -424,20 +424,41 @@ fn getFflags(completion: *Completion) u32 {
 /// registration is reported to the op that asked for it.
 fn applyChange(self: *Self, change: std.c.Kevent) net.E {
     var changes = [1]std.c.Kevent{change};
-    changes[0].flags |= std.c.EV.RECEIPT;
     var receipts: [1]std.c.Kevent = undefined;
-    while (true) {
-        const rc = std.c.kevent(self.kqueue_fd, &changes, 1, &receipts, 1, null);
+    const err = applyWithReceipts(self.kqueue_fd, &changes, &receipts);
+    if (err != .SUCCESS) return err;
+    return @fromBackingInt(@intCast(receipts[0].data));
+}
+
+/// Apply `changes` to the kqueue `kq` at once with EV_RECEIPT, which makes the
+/// kernel answer each change with its own receipt in `receipts` (EV_ERROR set,
+/// the change's errno or 0 in `data`) instead of reporting events. Fails if the
+/// call does or if the answer is not one receipt per change, as from a kernel
+/// that ignored the flag. The zero timeout keeps such a kernel from blocking
+/// the caller in the event scan.
+fn applyWithReceipts(kq: i32, changes: []std.c.Kevent, receipts: []std.c.Kevent) net.E {
+    std.debug.assert(receipts.len == changes.len);
+    for (changes) |*change| change.flags |= std.c.EV.RECEIPT;
+    const zero: std.c.timespec = .{ .sec = 0, .nsec = 0 };
+    const count: usize = while (true) {
+        const rc = std.c.kevent(kq, changes.ptr, @intCast(changes.len), receipts.ptr, @intCast(receipts.len), &zero);
         switch (posix.errno(rc)) {
-            .SUCCESS => break,
+            .SUCCESS => break @intCast(rc),
             .INTR => continue,
             else => |err| return err,
         }
+    };
+    if (count != changes.len) {
+        log.err("kqueue: {} of {} change receipts returned", .{ count, changes.len });
+        return .NOSYS;
     }
-    // With EV_RECEIPT the change always comes back with EV_ERROR set and its
-    // errno (or 0) in `data`.
-    std.debug.assert(receipts[0].flags & EV_ERROR != 0);
-    return @fromBackingInt(@intCast(receipts[0].data));
+    for (receipts) |receipt| {
+        if (receipt.flags & EV_ERROR == 0) {
+            log.err("kqueue: an event returned in place of a change receipt", .{});
+            return .NOSYS;
+        }
+    }
+    return .SUCCESS;
 }
 
 fn addObjectWait(self: *Self, state: *LoopState, completion: *Completion) void {
@@ -537,7 +558,7 @@ pub fn changeInterest(poller_fd: i32, fd: NetHandle, old: readiness.Dirs, new: r
         changes[n] = .{
             .ident = @intCast(fd),
             .filter = filterForDir(dir),
-            .flags = action | std.c.EV.RECEIPT,
+            .flags = action,
             .fflags = 0,
             .data = 0,
             .udata = regUdata(gen),
@@ -545,20 +566,13 @@ pub fn changeInterest(poller_fd: i32, fd: NetHandle, old: readiness.Dirs, new: r
         n += 1;
     }
     if (n == 0) return .SUCCESS;
-    // With EV_RECEIPT every change reports its own outcome, so a failing one
-    // does not hide the others: EV_ERROR is set on each, with the errno (or 0)
-    // in `data`.
+    // Every change reports its own outcome, so a failing one does not hide the
+    // others.
     var receipts: [2]std.c.Kevent = undefined;
-    const count: usize = while (true) {
-        const rc = std.c.kevent(poller_fd, &changes, @intCast(n), &receipts, @intCast(n), null);
-        switch (posix.errno(rc)) {
-            .SUCCESS => break @intCast(rc),
-            .INTR => continue,
-            else => |err| return err,
-        }
-    };
-    for (receipts[0..count]) |receipt| {
-        if (receipt.flags & EV_ERROR == 0 or receipt.data == 0) continue;
+    const apply_err = applyWithReceipts(poller_fd, changes[0..n], receipts[0..n]);
+    if (apply_err != .SUCCESS) return apply_err;
+    for (receipts[0..n]) |receipt| {
+        if (receipt.data == 0) continue;
         const err: readiness.E = @fromBackingInt(@intCast(receipt.data));
         const dir: readiness.Dir = if (receipt.filter == std.c.EVFILT.READ) .read else .write;
         // Deleting a knote the kernel already dropped with a closed fd.
