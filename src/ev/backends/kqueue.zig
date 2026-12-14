@@ -1211,6 +1211,13 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             return .completed;
         },
         .mach_port => {
+            // EV_ERROR is a refused registration: no message is known to be
+            // waiting, and the caller's mach_msg would block the thread.
+            if ((event.flags & EV_ERROR) != 0 and event.data != 0) {
+                log.err("kqueue refused a Mach port wait: errno {d}", .{event.data});
+                comp.setError(error.Unexpected);
+                return .completed;
+            }
             comp.setResult(.mach_port, {});
             return .completed;
         },
