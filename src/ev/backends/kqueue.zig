@@ -727,8 +727,10 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
                 state.markCompletedFromBackend(c);
                 return;
             };
-            data.internal.offset = data.offset;
-            data.internal.remaining = @intCast(@min(@as(u64, data.remaining), file_size -| data.offset));
+            data.internal = .{
+                .offset = data.offset,
+                .remaining = @intCast(@min(@as(u64, data.remaining), file_size -| data.offset)),
+            };
             readiness.submitIo(self, state, c);
         },
     }
