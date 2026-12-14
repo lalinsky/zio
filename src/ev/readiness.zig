@@ -51,6 +51,7 @@
 //! never wake.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const os = @import("../os/root.zig");
 const net = @import("../os/net.zig");
 const Completion = @import("completion.zig").Completion;
@@ -788,6 +789,8 @@ fn testEntry(backend: *TestBackend, fd: net.fd_t) ?Entry {
 }
 
 test "readiness: cancel of an op that onEvent already finished leaves it alone" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     // onEvent finishes A, B and C in one pass and leaves D parked. While it
     // completes A, a cancel of B (still linked in onEvent's finish list) must
     // report it as already claimed, and must not touch the waiter queue.
@@ -832,6 +835,8 @@ test "readiness: cancel of an op that onEvent already finished leaves it alone" 
 }
 
 test "readiness: a registration is dropped after two edges with no waiter" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 7;
     TestBackend.reset();
 
@@ -868,6 +873,8 @@ test "readiness: a registration is dropped after two edges with no waiter" {
 }
 
 test "readiness: an event of both directions is no idle edge of either" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 8;
     TestBackend.reset();
 
@@ -907,6 +914,8 @@ test "readiness: an event of both directions is no idle edge of either" {
 }
 
 test "readiness: registering a socket drops other loops' idle registrations of it" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 9;
     TestBackend.reset();
 
@@ -949,6 +958,8 @@ test "readiness: registering a socket drops other loops' idle registrations of i
 }
 
 test "readiness: a loop registering one direction leaves the other to other loops" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 10;
     TestBackend.reset();
 
@@ -990,6 +1001,8 @@ test "readiness: a loop registering one direction leaves the other to other loop
 }
 
 test "readiness: an op that cannot be registered is finished and leaves nothing behind" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 12;
     TestBackend.reset();
 
@@ -1013,6 +1026,8 @@ test "readiness: an op that cannot be registered is finished and leaves nothing 
 }
 
 test "readiness: a wait list keeps its order through removals anywhere" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var ops: [4]NetRecv = undefined;
     var buf: [1]u8 = undefined;
     var iov: [1]os.iovec = undefined;
@@ -1047,10 +1062,14 @@ test "readiness: a wait list keeps its order through removals anywhere" {
 }
 
 test "readiness: an entry holds one pointer per direction" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     try std.testing.expect(@sizeOf(Entry) <= 24);
 }
 
 test "readiness: a transient registration is dropped with its last waiter" {
+    // Registrations are for epoll and kqueue; the fake fds below are POSIX ones.
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const fd: net.fd_t = 11;
     TestBackend.reset();
 
