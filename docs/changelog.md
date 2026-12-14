@@ -138,6 +138,12 @@ All notable changes to this project will be documented in this file.
 - Fixed a rare race on macOS and BSD where closing a socket could leave a stale readiness
   registration on a new file that reused its descriptor number.
 
+- Fixed `ev.PipePoll` on macOS and BSD reporting a descriptor the kernel refuses to watch,
+  such as `/dev/tty` or `/dev/null` on macOS, as ready, so a caller polling it again spun.
+  A refusal with `EINVAL` now fails with `error.PollNotSupported`, new in
+  `ev.PipePoll.Error`; other refusals fail with the error for their errno. A write poll on
+  a pipe whose read end is closed is still reported as ready.
+
 - Fixed Windows terminating the process right after delivering a `terminate` signal, before
   the waiting task could clean up.
 
