@@ -58,6 +58,71 @@ test "readiness: a socket closed off the loop leaves no registration for its reu
     try std.testing.expectEqual(1, try second.getResult());
 }
 
+test "readiness: a socket closed on a loop of another group leaves no registration for its reused fd" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    // A standalone loop, in a group of its own.
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var buf: [16]u8 = undefined;
+    var iov: [1]os.iovec = undefined;
+
+    // Park a receive so `loop` registers the socket, then cancel it.
+    const old = try net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    var first: NetRecv = .init(old[0], .fromSlice(&buf, &iov), .{});
+    loop.add(&first.c);
+    loop.cancel(&first.c);
+    try loop.run();
+    try std.testing.expectError(error.Canceled, first.getResult());
+
+    // Close it on another standalone loop, so in another group, on a thread
+    // of its own.
+    const Closer = struct {
+        fn run(fd: net.fd_t, err: *?anyerror) void {
+            runInner(fd) catch |e| {
+                err.* = e;
+            };
+        }
+
+        fn runInner(fd: net.fd_t) !void {
+            var other: Loop = undefined;
+            try other.init(.{});
+            defer other.deinit();
+            var close: NetClose = .init(fd);
+            other.add(&close.c);
+            try other.run();
+            try close.c.getResult(.net_close);
+        }
+    };
+    var close_err: ?anyerror = null;
+    const thread = try std.Thread.spawn(.{}, Closer.run, .{ old[0], &close_err });
+    thread.join();
+    if (close_err) |err| return err;
+    net.close(old[1]);
+
+    const new = try net.socketpair(.unix, .stream, .ip, .{ .nonblocking = true });
+    defer net.close(new[0]);
+    defer net.close(new[1]);
+    if (new[0] != old[0]) return error.SkipZigTest;
+
+    var second: NetRecv = .init(new[0], .fromSlice(&buf, &iov), .{});
+    loop.add(&second.c);
+    _ = try net.send(new[1], &.{net.iovecConstFromSlice("x")}, .{});
+
+    var stopwatch = time.Stopwatch.start();
+    while (second.c.loadState().phase != .dead and stopwatch.read().toMilliseconds() < 1000) {
+        try loop.poll(.fromMilliseconds(100));
+    }
+    if (second.c.loadState().phase != .dead) {
+        loop.cancel(&second.c);
+        try loop.run();
+        return error.TestUnexpectedResult;
+    }
+    try std.testing.expectEqual(1, try second.getResult());
+}
+
 test "readiness: a socket used on another loop wakes this one while that loop is not polling" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     if (single_owner) return error.SkipZigTest;

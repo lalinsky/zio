@@ -221,8 +221,8 @@ const Shard = struct {
 
 /// Per-group record of which loops have which sockets registered. Loops acquire
 /// it on init and release it on deinit. A `Holders` with live loops is linked
-/// into `live_holders`, so a socket closed by a thread that runs no loop can
-/// still be purged from it (`purgeAll`).
+/// into `live_holders`, so a close anywhere, on any loop or none, purges it
+/// (`purgeAll`).
 ///
 /// Lock order: a shard's mutex, then an `FdTable`'s. A loop never holds its own
 /// mutex while taking a shard's.
@@ -374,8 +374,12 @@ var live_holders_mutex: os.Mutex = .init();
 /// the mutex when no loop has a table.
 var live_holders: ?*Holders = null;
 
-/// Purge `fd` from every live `Holders`, for a close that does not run on a
-/// loop and so does not know which group the fd was used in. A group that
+/// Remove an fd that is about to be closed from every loop of every live
+/// group. Every close calls it, on a loop or not: the fd may have been used in
+/// any group, so purging only the closing loop's group would leave another
+/// group's registration behind for an fd that reuses the number. Only
+/// persistent registrations can outlive their waiters, so this finds only
+/// sockets, but a socket can be closed as a file or a pipe too. A group that
 /// becomes live during the call cannot have registered an fd being closed.
 pub fn purgeAll(fd: net.fd_t) void {
     if (@atomicLoad(?*Holders, &live_holders, .acquire) == null) return;
@@ -636,15 +640,6 @@ pub fn detach(self: anytype, target: *Completion, fd: net.fd_t, dir: Dir) bool {
         if (entry.registered == 0) _ = table.entries.remove(fdKey(fd));
     }
     return true;
-}
-
-/// Remove an fd that is about to be closed from every loop of this loop's
-/// group. Only persistent registrations can outlive their waiters, so this
-/// finds only sockets, but any close calls it: a socket can be closed as a file
-/// or a pipe.
-pub fn purge(self: anytype, fd: net.fd_t) void {
-    const table: *FdTable = self.fds;
-    table.holders.purge(fd);
 }
 
 /// Generic submit for ops with a syscall of their own (socket reads, writes
