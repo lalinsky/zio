@@ -410,7 +410,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
             const data = c.cast(NetClose);
             // Tear down the persistent registration before the fd is closed, so a
             // future socket that reuses this fd number starts clean on every loop.
-            readiness.purge(self, data.handle);
+            readiness.purgeAll(data.handle);
             common.handleNetClose(c);
             state.markCompletedFromBackend(c);
         },
@@ -448,7 +448,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
         .file_read_streaming, .file_write_streaming => readiness.submitIo(self, state, c),
         .pipe_close => {
             const data = c.cast(PipeClose);
-            readiness.purge(self, data.handle);
+            readiness.purgeAll(data.handle);
             if (fs.close(data.handle)) |_| {
                 c.setResult(.pipe_close, {});
             } else |err| {
