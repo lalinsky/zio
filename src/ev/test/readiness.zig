@@ -221,7 +221,16 @@ test "readiness: a socket read as a stream file after a socket receive on the sa
     loop.add(&read.c);
     try loop.poll(.zero);
     _ = try net.send(fds[1], &.{net.iovecConstFromSlice("x")}, .{});
-    try loop.run();
+
+    var stopwatch = time.Stopwatch.start();
+    while (read.c.loadState().phase != .dead and stopwatch.read().toMilliseconds() < 1000) {
+        try loop.poll(.fromMilliseconds(100));
+    }
+    if (read.c.loadState().phase != .dead) {
+        loop.cancel(&read.c);
+        try loop.run();
+        return error.TestUnexpectedResult;
+    }
     try std.testing.expectEqual(1, try read.getResult());
 }
 
