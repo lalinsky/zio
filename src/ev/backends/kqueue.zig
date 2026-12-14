@@ -23,6 +23,7 @@ const NetSendMmsg = @import("../completion.zig").NetSendMmsg;
 const NetSendFile = @import("../completion.zig").NetSendFile;
 const NetClose = @import("../completion.zig").NetClose;
 const PipeClose = @import("../completion.zig").PipeClose;
+const PipePoll = @import("../completion.zig").PipePoll;
 const MachPort = @import("../completion.zig").MachPort;
 const ProcessWait = @import("../completion.zig").ProcessWait;
 const fs = @import("../../os/fs.zig");
@@ -826,6 +827,14 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
 
 const CheckResult = enum { completed, requeue };
 
+/// Whether a refused EVFILT_WRITE registration may only say that the pipe's
+/// read end is already closed: FreeBSD answers EPIPE, NetBSD EBADF. The next
+/// write reports it. NetBSD's EBADF does not tell this apart from a closed
+/// descriptor, whose next write fails too.
+fn isReadEndClosed(errno: net.E) bool {
+    return errno == .PIPE or (builtin.os.tag == .netbsd and errno == .BADF);
+}
+
 fn handleKqueueError(event: *const std.c.Kevent, comptime errnoToError: fn (net.E) anyerror) ?anyerror {
     const has_error = (event.flags & EV_ERROR) != 0;
     const has_eof = (event.flags & EV_EOF) != 0;
@@ -1143,8 +1152,27 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
         .pipe_close => unreachable, // Handled synchronously in submit
         .pipe_create => unreachable, // Handled synchronously in submit
         .pipe_poll => {
-            // For poll operations, any event (error, EOF, or readiness) means "ready"
-            // The actual error (if any) will be discovered on the next read/write
+            // EV_ERROR is a refused registration (see failRegistration):
+            // nothing watches the descriptor, so the next read or write need
+            // not report anything, and a caller that polls again would spin.
+            if ((event.flags & EV_ERROR) != 0 and event.data != 0) {
+                const errno: net.E = @fromBackingInt(@intCast(@as(i32, @intCast(event.data))));
+                const dir = comp.cast(PipePoll).event;
+                if (dir == .write and isReadEndClosed(errno)) {
+                    comp.setResult(.pipe_poll, {});
+                } else if (errno == .INVAL) {
+                    // A file the filter cannot watch, as macOS answers for
+                    // /dev/tty and /dev/null: expected, so not logged as
+                    // unexpected.
+                    comp.setError(error.PollNotSupported);
+                } else switch (dir) {
+                    .read => comp.setError(fs.errnoToFileReadError(errno)),
+                    .write => comp.setError(fs.errnoToFileWriteError(errno)),
+                }
+                return .completed;
+            }
+            // Otherwise any event (EOF or readiness) means "ready"; an error,
+            // if any, is reported by the next read or write.
             comp.setResult(.pipe_poll, {});
             return .completed;
         },
