@@ -491,12 +491,9 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
 /// Cancel a completion - infallible.
 /// Note: target.canceled is already set by loop.add() or loop.cancel() before this is called.
 pub fn cancel(self: *Self, state: *LoopState, target: *Completion) void {
-    // Every op still running here is parked in this loop's waiters for its fd.
-    // If detach finds the op already claimed by readiness.onEvent (a callback it
-    // ran is canceling it), it has a natural result, so leave it alone rather
-    // than overwriting it with Canceled and completing it twice. A socket's
-    // registration is left in place, and dropped later if it goes unused; any
-    // other is dropped with its last waiter.
+    // Every op still running here is parked in this loop's waiters for its fd,
+    // unless readiness.onEvent already claimed it and is completing it (see
+    // readiness.detach).
     const fd: NetHandle, const dir: readiness.Dir = switch (target.op) {
         .process_wait => .{ @intCast(target.cast(ProcessWait).internal.pidfd), .read },
         else => .{ readiness.handleOf(target), readiness.dirForOp(target) },
