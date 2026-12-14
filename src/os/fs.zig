@@ -153,11 +153,11 @@ pub const FileStatInfo = struct {
     /// expose this (e.g. Windows).
     block_size: u32,
     /// Access time in nanoseconds since Unix epoch
-    atime: i64,
+    atime: i96,
     /// Modification time in nanoseconds since Unix epoch
-    mtime: i64,
+    mtime: i96,
     /// Change time (POSIX) / Creation time (Windows) in nanoseconds since Unix epoch
-    ctime: i64,
+    ctime: i96,
 };
 
 pub const FileOpenMode = enum {
@@ -1631,9 +1631,10 @@ pub fn fileSyncRange(fd: fd_t, offset: u64, len: u64, flags: FileSyncRangeFlags)
 /// Move the file position by `offset` bytes, relative to the current position.
 pub fn fileSeekBy(fd: fd_t, offset: i64) FileSeekError!void {
     if (builtin.os.tag == .windows) {
-        return seekWindows(fd, offset, w.FILE_CURRENT);
+        _ = try seekWindows(fd, offset, w.FILE_CURRENT);
+        return;
     }
-    return seekPosix(fd, offset, posix.system.SEEK.CUR);
+    _ = try seekPosix(fd, offset, posix.system.SEEK.CUR);
 }
 
 /// Set the file position to `offset` bytes from the start of the file.
@@ -1642,18 +1643,29 @@ pub fn fileSeekTo(fd: fd_t, offset: u64) FileSeekError!void {
     // no representation to seek to.
     const signed = std.math.cast(i64, offset) orelse return error.Unseekable;
     if (builtin.os.tag == .windows) {
-        return seekWindows(fd, signed, w.FILE_BEGIN);
+        _ = try seekWindows(fd, signed, w.FILE_BEGIN);
+        return;
     }
-    return seekPosix(fd, signed, posix.system.SEEK.SET);
+    _ = try seekPosix(fd, signed, posix.system.SEEK.SET);
 }
 
-fn seekWindows(handle: fd_t, offset: i64, move_method: w.DWORD) FileSeekError!void {
-    if (w.SetFilePointerEx(handle, offset, null, move_method) == w.FALSE) {
+/// Return the current file position.
+pub fn fileGetPos(fd: fd_t) FileSeekError!u64 {
+    if (builtin.os.tag == .windows) {
+        return seekWindows(fd, 0, w.FILE_CURRENT);
+    }
+    return seekPosix(fd, 0, posix.system.SEEK.CUR);
+}
+
+fn seekWindows(handle: fd_t, offset: i64, move_method: w.DWORD) FileSeekError!u64 {
+    var new_pos: w.LARGE_INTEGER = undefined;
+    if (w.SetFilePointerEx(handle, offset, &new_pos, move_method) == w.FALSE) {
         return errnoToFileSeekError(w.GetLastError());
     }
+    return @intCast(new_pos);
 }
 
-fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!void {
+fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!u64 {
     // `off_t` is narrower than 64 bits on some platforms; an offset that does
     // not fit is one the file cannot be positioned at.
     const off = std.math.cast(posix.off_t, offset) orelse return error.Unseekable;
@@ -1661,9 +1673,10 @@ fn seekPosix(fd: fd_t, offset: i64, whence: u32) FileSeekError!void {
     const sc = try syscall_cancel.Syscall.begin();
     defer sc.finish();
     while (true) {
-        const rc = posix.sys.lseek(fd, off, whence, null);
+        var new_pos: u64 = undefined;
+        const rc = posix.sys.lseek(fd, off, whence, &new_pos);
         switch (posix.errno(rc)) {
-            .SUCCESS => return,
+            .SUCCESS => return new_pos,
             .INTR => {
                 try sc.checkCancel();
                 continue;
@@ -2573,8 +2586,8 @@ fn statToFileStat(stat_buf: posix.system.Stat) FileStatInfo {
     };
 }
 
-fn timespecToNanos(ts: posix.system.timespec) i64 {
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+fn timespecToNanos(ts: posix.system.timespec) i96 {
+    return @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 fn statxToFileStat(statx_buf: std.os.linux.Statx) FileStatInfo {
@@ -2603,8 +2616,8 @@ fn statxToFileStat(statx_buf: std.os.linux.Statx) FileStatInfo {
     };
 }
 
-fn statxTimeToNanos(ts: std.os.linux.statx_timestamp) i64 {
-    return @as(i64, ts.sec) * std.time.ns_per_s + ts.nsec;
+fn statxTimeToNanos(ts: std.os.linux.statx_timestamp) i96 {
+    return @as(i96, ts.sec) * std.time.ns_per_s + ts.nsec;
 }
 
 pub fn errnoToFileStatError(errno: posix.system.E) FileStatError {
@@ -3829,4 +3842,21 @@ fn ioctlWindows(handle: fd_t, code: std.os.windows.CTL_CODE, in: []const u8, out
         io_status.Information = 0;
     }
     return io_status;
+}
+
+test "timespecToNanos converts exactly outside the i64 nanosecond range" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    // Targets with a 32-bit timespec.sec cannot hold the value.
+    const Sec = @TypeOf(@as(posix.system.timespec, undefined).sec);
+    if (@as(i96, std.math.maxInt(Sec)) < 16_000_000_000) return error.SkipZigTest;
+    const ts: posix.system.timespec = .{ .sec = 16_000_000_000, .nsec = 500_000_000 };
+    try std.testing.expectEqual(@as(i96, 16_000_000_000 * std.time.ns_per_s + 500_000_000), timespecToNanos(ts));
+}
+
+test "statxTimeToNanos converts exactly outside the i64 nanosecond range" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    var ts: std.os.linux.statx_timestamp = std.mem.zeroes(std.os.linux.statx_timestamp);
+    ts.sec = 16_000_000_000;
+    ts.nsec = 500_000_000;
+    try std.testing.expectEqual(@as(i96, 16_000_000_000 * std.time.ns_per_s + 500_000_000), statxTimeToNanos(ts));
 }

@@ -503,6 +503,21 @@ pub const LoopState = struct {
             }
         }
     }
+
+    /// Empty the cancel-resend list as the loop is torn down, firing each
+    /// entry's release hook. A worker can acknowledge its cancel after the last
+    /// sweep, and no sweep runs after this. Loop-thread only.
+    fn releaseResend(self: *LoopState) void {
+        while (self.cancel_resend) |node| {
+            self.cancel_resend = node.resend_next;
+            node.resend_next = null;
+            node.resend_key = null;
+            if (node.resend_release) |release| {
+                node.resend_release = null;
+                release(node);
+            }
+        }
+    }
 };
 
 pub const Loop = struct {
@@ -591,6 +606,7 @@ pub const Loop = struct {
 
     pub fn deinit(self: *Loop) void {
         self.assertOwnThread();
+        self.state.releaseResend();
         if (in_debug_mode) current_loop = null;
         // Handles still armed (the loop was stopped) can be notified at any
         // time; turn new notifiers away from the loop and wait out the ones
@@ -661,6 +677,17 @@ pub const Loop = struct {
         if (self.state.requestWake(LoopState.wake_async)) self.backend.wake(&self.state);
     }
 
+    /// Advance the scan before arming a relative timeout, so its deadline is
+    /// computed against a fresh `now` in its own clock (via `nowFor` in
+    /// `armTimer`). An absolute deadline does not read `now`, so it keeps the
+    /// scan snapshot; the next poll refreshes it before checking timers.
+    fn refreshNowFor(self: *Loop, timeout: Timeout) void {
+        switch (timeout) {
+            .duration => self.state.updateNow(),
+            .none, .deadline => {},
+        }
+    }
+
     /// Set or reset a timer with a new timeout (works immediately, no completion required)
     pub fn setTimer(self: *Loop, timer: *Timer, timeout: Timeout) void {
         self.state.lockTimers();
@@ -674,9 +701,7 @@ pub const Loop = struct {
         // markCompleted pending outside this lock); rearm from the callback
         // (or after it), never concurrently with the fire.
         std.debug.assert(!(st.phase == .running and timer.c.has_result));
-        // Advance the scan so this timer's deadline is computed against a fresh
-        // `now` in its own clock (via `nowFor` in `armTimer`).
-        self.state.updateNow();
+        self.refreshNowFor(timeout);
         timer.timeout = timeout;
         if (st.phase == .running) {
             self.state.disarmTimer(timer);
@@ -701,7 +726,7 @@ pub const Loop = struct {
         if (timer.c.getLoop() != self) return false;
         const st = timer.c.loadState();
         if (st.phase != .running or st.cancel_inflight or timer.c.has_result) return false;
-        self.state.updateNow();
+        self.refreshNowFor(timeout);
         timer.timeout = timeout;
         self.state.disarmTimer(timer);
         self.state.armTimer(timer);
@@ -915,6 +940,56 @@ pub const Loop = struct {
         self.addInternal(completion);
     }
 
+    /// Submit the children of a gather group.
+    fn addGatherChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
+    /// Submit the children of a group canceled before its own submission. Each
+    /// child completes as canceled without starting, and the group completes as
+    /// canceled after the last of them.
+    fn addCanceledChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            _ = c.requestCancel();
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
+    /// Submit the children of a race group. Once a child has completed during
+    /// its own submission, the race is decided: the rest are canceled before
+    /// they start, instead of being submitted only to be canceled by the race.
+    ///
+    /// The children not yet submitted hold the group open, so a submitted
+    /// child is still alive while `next` is non-null. After the last one, the
+    /// group can complete and free them.
+    fn addRaceChildren(self: *Loop, group: *Group) void {
+        var decided = false;
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            if (decided) _ = c.requestCancel();
+            self.addInternal(c);
+            if (!decided and next != null) {
+                decided = switch (c.loadState().phase) {
+                    .completed, .dead => true,
+                    .new, .running => false,
+                };
+            }
+            node = next;
+        }
+    }
+
     fn addInternal(self: *Loop, completion: *Completion) void {
         completion.setLoop(self);
         const old = completion.enterRunning();
@@ -922,11 +997,7 @@ pub const Loop = struct {
             completion.reset();
         }
 
-        if (old.cancel_requested) {
-            // Groups cannot be canceled before submission
-            if (completion.op == .group) {
-                @panic("cannot cancel a group before adding it to the loop");
-            }
+        if (old.cancel_requested and completion.op != .group) {
             completion.setError(error.Canceled);
             self.state.markCompleted(completion);
             return;
@@ -938,17 +1009,18 @@ pub const Loop = struct {
 
                 if (group.remaining.load(.acquire) == 0) {
                     // Empty group - complete immediately
-                    group.c.setResult(.group, {});
-                    self.state.markCompleted(&group.c);
-                } else {
-                    // Add all children to the loop
-                    var node = group.head;
-                    while (node) |n| {
-                        const next = n.next;
-                        const c: *Completion = @fieldParentPtr("group", n);
-                        self.addInternal(c);
-                        node = next;
+                    if (old.cancel_requested) {
+                        group.c.setError(error.Canceled);
+                    } else {
+                        group.c.setResult(.group, {});
                     }
+                    self.state.markCompleted(&group.c);
+                } else if (old.cancel_requested) {
+                    self.addCanceledChildren(group);
+                } else if (group.race.load(.monotonic)) {
+                    self.addRaceChildren(group);
+                } else {
+                    self.addGatherChildren(group);
                 }
                 return;
             },

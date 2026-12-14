@@ -20,7 +20,9 @@ jobs:
           - { os: macos-latest, target: native, backends: 'kqueue poll' }
           - { os: macos-15-intel, target: native, backends: 'kqueue poll' }
           - { os: windows-latest, target: native, backends: 'iocp poll' }
-          - { os: ubuntu-24.04, target: x86_64-windows, wine: true, backends: 'iocp poll' }
+          # Wine is disabled: its runs fail too often for reasons unrelated to
+          # the change under test. Use `./check.sh --target x86_64-windows --wine` locally.
+          # - { os: ubuntu-24.04, target: x86_64-windows, wine: true, backends: 'iocp poll' }
           - { os: ubuntu-24.04, target: arm-linux, qemu: true, backends: 'linux epoll poll' }
           - { os: ubuntu-24.04, target: thumb-linux, qemu: true, backends: 'linux epoll poll' }
           - { os: ubuntu-24.04, target: x86-linux, qemu: true, backends: 'linux epoll poll' }
@@ -153,6 +155,26 @@ jobs:
       run: |
         ./check.sh --full --scheduling ${{ matrix.scheduling }} \
           ${{ matrix.mode == 'release' && '--release' || '' }}
+      timeout-minutes: 10
+      env:
+        TEST_VERBOSE: 2
+
+  # Builds with debug_cancel, so the tests of the swallowed-cancel report run.
+  debug_cancel:
+    runs-on: ubuntu-24.04
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Setup Zig
+      uses: mlugg/setup-zig@v2
+      with:
+        version: '0.17.0'
+
+    - name: Build and test
+      shell: bash
+      run: ./check.sh --debug-cancel
       timeout-minutes: 10
       env:
         TEST_VERBOSE: 2

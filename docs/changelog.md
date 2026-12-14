@@ -10,7 +10,38 @@ All notable changes to this project will be documented in this file.
   can now return `error.Interrupted`, so exhaustive switches on their errors need a case
   for it. It is returned only after `CompletionQueue.interrupt` is called.
 
+- `File.readStreaming` and `File.writeStreaming` now take a plain slice instead of
+  `ev.ReadBuf`/`ev.WriteBuf`. `File.readBuf`, `File.writeBuf`, `File.readStreamingTimeout`,
+  `File.writeStreamingTimeout` and the `ReadStreamingError`/`WriteStreamingError` sets are
+  gone. Use `File.ReadError`/`File.WriteError`, the new vectored variants, or the
+  `prep*` functions to build an `ev` operation directly. `File.Reader` and `File.Writer`
+  still support `setTimeout`.
+
+- `zio.fs.openFile` and `zio.fs.openDir` now take flags, like their `Dir` counterparts.
+
 ### Added
+
+- Added `File.readStreamingVec` and `File.writeStreamingVec`, plus `File.writeAll` and
+  `File.writeStreamingAll`, which loop over short writes.
+
+- Added `File.seekTo`, `File.seekBy` and `File.getPos` for the position used by the
+  streaming reads and writes, and `File.isTty`.
+
+- Added advisory file locking: `File.lock`, `File.tryLock`, `File.unlock` and
+  `File.downgradeLock`. `lock` waits by polling with a backoff, so it does not block the
+  executor. The `std.Io` adapter now uses these.
+
+- Added `Dir.readFileAlloc`, `Dir.readFileBuf`, `Dir.writeFile` and `Dir.createDirPath`
+  (`mkdir -p`).
+
+- Added `Dir.copyFile` and `zio.fs.copyFile`, which copy a file through a temporary file
+  renamed into place, keeping the source's permission bits, with options to refuse
+  overwriting and to sync the copy before it is published.
+
+- Added cwd-relative `zio.fs` functions for the `Dir` path operations that lacked one:
+  `readFileAlloc`, `readFileBuf`, `writeFile`, `createDirPath`, `renamePreserve`,
+  `readLink`, `symLink`, `hardLink`, `realPath` (for `Dir.realPathFile`),
+  `setFilePermissions`, `setFileOwner` and `setFileTimestamps`.
 
 - On Windows, `SignalKind` now has `ctrl_c`, `ctrl_break`, `ctrl_close`, `ctrl_logoff` and
   `ctrl_shutdown`, with `interrupt` and `terminate` kept as aliases.
@@ -21,6 +52,13 @@ All notable changes to this project will be documented in this file.
   `ev.Async` in the queue. Added the `zio.Interruptible` error set.
 
 ### Changed
+
+- Tasks are allocated with the runtime's allocator instead of a mutex-protected pool
+  shared by all executors. With a general-purpose allocator that keeps per-thread caches
+  (`std.heap.smp_allocator`, jemalloc), spawning a task is 15-25% faster with several
+  executors, and the memory of finished tasks goes back to the allocator instead of
+  staying in the pool until the runtime is deinitialized. A slow allocator passed to
+  `Runtime.init` now affects every spawn.
 
 - Tasks woken by I/O completions are scheduled as each completion is processed again,
   instead of as one batch per event loop poll with several idle executors woken at once.
@@ -41,6 +79,28 @@ All notable changes to this project will be documented in this file.
 
 ### Fixed
 
+- A group spawn that failed with `error.RuntimeShutdown` freed the task even when a
+  concurrent `Group.cancel` had already taken it from the group, which then canceled and
+  released the freed task. The task is now freed by whichever of the two drops the last
+  reference.
+
+- `Stream.Writer.sendFile` ignored the timeout set with `Stream.Writer.setTimeout` (#973).
+
+- Opening a directory with `allow_directory = false` returned a file handle instead of
+  `error.IsDir` on backends that open files on the thread pool (#383).
+
+- A blocking task canceled during a blocking syscall leaked if the runtime shut down right
+  after it finished.
+
+- Reading the metadata of a file with a timestamp after 2262 or before 1677 panicked.
+  `FileStatInfo.atime`, `mtime` and `ctime` are now `i96` nanoseconds, like
+  `std.Io.Timestamp`.
+
+- On Windows, with `zio.debug_io` as std's debug Io, a `main` that returned an error
+  panicked with an integer overflow and a recursive panic instead of printing the error
+  return trace (#958). Positional file reads and writes made outside a task, as std's
+  symbolizer makes them to read the PDB, were refused as unseekable, and std's reader then
+  sought to the wrong offsets. They now run at their offset.
 - `Signal`'s handler is now async-signal-safe. It used to wake waiting tasks itself, taking
   locks and touching the scheduler from signal context, which could hang or corrupt the
   executor that the signal interrupted. It now only records the signal, wakes waiting
@@ -48,6 +108,13 @@ All notable changes to this project will be documented in this file.
 - Fixed `Signal` losing a signal that arrived just as a task started waiting, and a race
   between initializing and deinitializing watchers that could leave the wrong OS signal
   handler installed.
+
+- With `debug_cancel`, a timeout that `AutoCancel.check` or `withTimeout` turned into
+  `error.Timeout` was reported as a swallowed cancel at the task's next wait (#972), and a
+  swallowed cancel went unreported if the task later handled another one.
+
+- Fixed a crash when a task's memory was freed with an allocator that had to wait on a lock,
+  such as a debug allocator capturing a stack trace.
 
 - `setsockopt` failing with `EINVAL`, such as `TCP_NODELAY` on an already shut down
   connection on macOS, is no longer logged as an unexpected error.
@@ -59,6 +126,9 @@ All notable changes to this project will be documented in this file.
   descriptor number was reused after a close off the event loop or through a file handle.
 
 - Fixed `std.Io.net.Stream.readWithControl` and `readerWithControl` never receiving control data.
+
+- Fixed a growing coroutine stack overflowing before it reached its maximum size, when the
+  last growth step did not fit in a whole chunk.
 
 - Fixed accept errors that belong to a single queued connection being reported as
   unexpected or fatal, and a crash in accept on Windows.

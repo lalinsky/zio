@@ -196,6 +196,75 @@ test "group: cancel cancels all children" {
     try std.testing.expectError(error.Canceled, group.getResult());
 }
 
+test "group: canceled before submission cancels its children before they start" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer1: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var timer2: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var inner: Group = .init(.gather);
+    inner.add(&timer2.c);
+    var group: Group = .init(.gather);
+    group.add(&timer1.c);
+    group.add(&inner.c);
+
+    loop.cancel(&group.c);
+    loop.add(&group.c);
+
+    // Neither timer was armed: both completed as canceled at submission.
+    try std.testing.expect(timer1.c.loadState().phase != .running);
+    try std.testing.expect(timer2.c.loadState().phase != .running);
+
+    try loop.run();
+
+    try std.testing.expectError(error.Canceled, timer1.getResult());
+    try std.testing.expectError(error.Canceled, timer2.getResult());
+    try std.testing.expectError(error.Canceled, inner.getResult());
+    try std.testing.expectError(error.Canceled, group.getResult());
+}
+
+test "group: empty group canceled before submission completes as canceled" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var group: Group = .init(.gather);
+    loop.cancel(&group.c);
+    loop.add(&group.c);
+    try loop.run();
+
+    try std.testing.expectError(error.Canceled, group.getResult());
+}
+
+test "group: race decided inline during submission cancels a later child group" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var inner: Group = .init(.gather);
+    inner.add(&timer.c);
+
+    // Finishes inline when submitted, so the race cancels `inner` while it
+    // has not been submitted yet.
+    var ready: Async = .init();
+    ready.notify();
+    ready.c.flags.defer_callback = false;
+
+    // Submitted in reverse: `ready` first, then `inner`.
+    var race: Group = .init(.race);
+    race.add(&inner.c);
+    race.add(&ready.c);
+    loop.add(&race.c);
+    try loop.run();
+
+    try ready.getResult();
+    try std.testing.expectError(error.Canceled, timer.getResult());
+    try std.testing.expectError(error.Canceled, inner.getResult());
+    try race.getResult();
+}
+
 test "group: child error does not affect group result" {
     var loop: Loop = undefined;
     try loop.init(.{});
@@ -273,6 +342,58 @@ test "group: race mode first completer wins" {
     try std.testing.expectError(error.Canceled, slow_timer.getResult());
 
     // Group should succeed (first completer won)
+    try group.getResult();
+}
+
+test "group: race child completed at submission keeps the rest from starting" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var ready: Async = .init();
+    ready.notify();
+    var group: Group = .init(.race);
+
+    // Submitted in reverse: `ready` first, then the timer.
+    group.add(&timer.c);
+    group.add(&ready.c);
+    loop.add(&group.c);
+
+    // The timer was never armed: it completed as canceled at submission.
+    try std.testing.expect(timer.c.loadState().phase != .running);
+    try std.testing.expectError(error.Canceled, timer.getResult());
+
+    try loop.run();
+
+    try ready.getResult();
+    try group.getResult();
+}
+
+test "group: race child completed at submission keeps a later child group from starting" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var timer: Timer = .init(.{ .duration = .fromSeconds(10) });
+    var inner: Group = .init(.gather);
+    inner.add(&timer.c);
+    var ready: Async = .init();
+    ready.notify();
+    var group: Group = .init(.race);
+
+    // Submitted in reverse: `ready` first, then `inner`.
+    group.add(&inner.c);
+    group.add(&ready.c);
+    loop.add(&group.c);
+
+    try std.testing.expect(timer.c.loadState().phase != .running);
+
+    try loop.run();
+
+    try ready.getResult();
+    try std.testing.expectError(error.Canceled, timer.getResult());
+    try std.testing.expectError(error.Canceled, inner.getResult());
     try group.getResult();
 }
 

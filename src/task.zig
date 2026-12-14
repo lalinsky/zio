@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: MIT
 
 const std = @import("std");
-const MemoryPoolAligned = @import("utils/memory_pool.zig").MemoryPoolAligned;
 const ev = @import("ev/root.zig");
 
 const Runtime = @import("runtime.zig").Runtime;
@@ -119,8 +118,7 @@ pub const Closure = struct {
         const context_padding = context_alignment.forward(allocation_size) - allocation_size;
         allocation_size += context_padding + context_len;
 
-        // Allocate task from pool or fallback allocator
-        const allocation = try rt.task_pool.alloc(rt, allocation_size);
+        const allocation = try rt.allocator.alignedAlloc(u8, .fromByteUnits(task_alignment), allocation_size);
 
         return .{
             .closure = .{
@@ -135,8 +133,7 @@ pub const Closure = struct {
     }
 
     pub fn free(self: *const Closure, comptime TaskType: type, rt: *Runtime, task: *TaskType) void {
-        const allocation = self.getAllocationSlice(TaskType, task);
-        rt.task_pool.free(rt, allocation);
+        rt.allocator.free(self.getAllocationSlice(TaskType, task));
     }
 };
 
@@ -228,6 +225,10 @@ pub const AnyTask = struct {
 
     const CancelDebug = struct {
         addrs: [32]usize = undefined,
+        /// Errors delivered by `checkCancel` and not yet put back by `recancel`
+        /// or turned into a timeout by `checkAutoCancel`.
+        unhandled: u32 = 0,
+        /// Where the oldest of the `unhandled` errors was delivered.
         trace: ?std.debug.StackTrace = null,
         reported: bool = false,
         /// Nesting depth of waits that handle a cancellation themselves.
@@ -391,6 +392,8 @@ pub const AnyTask = struct {
     /// because the task may have migrated to another executor thread.
     pub fn yieldFrom(self: *AnyTask, initial_executor: *Executor, comptime mode: YieldMode, comptime cancel_mode: Executor.YieldCancelMode) if (cancel_mode == .allow_cancel) Cancelable!void else void {
         var executor = initial_executor;
+        // A no-suspend region must be exited on the executor that entered it.
+        std.debug.assert(executor.no_suspend == 0);
 
         // Check and consume cancellation flag before yielding (unless no_cancel).
         // On the cancel-error return, `state` must be left untouched: the tag is
@@ -545,7 +548,7 @@ pub const AnyTask = struct {
                 continue;
             }
             // The delivered error is pending again, so it was not swallowed.
-            if (zio_options.debug_cancel) self.cancel_debug.trace = null;
+            self.debugCancelHandled();
             break;
         }
     }
@@ -568,6 +571,8 @@ pub const AnyTask = struct {
                     current = prev;
                     continue;
                 }
+                // The delivered error became a timeout, so it was not swallowed.
+                self.debugCancelHandled();
                 return true;
             }
 
@@ -629,10 +634,23 @@ pub const AnyTask = struct {
             }
             if (zio_options.debug_cancel) {
                 const d = &self.cancel_debug;
-                d.trace = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &d.addrs);
+                if (d.unhandled == 0) {
+                    d.trace = std.debug.captureCurrentStackTrace(.{ .first_address = @returnAddress() }, &d.addrs);
+                }
+                d.unhandled += 1;
             }
             return error.Canceled;
         }
+    }
+
+    /// One delivered error was accounted for. Saturates, since `checkAutoCancel`
+    /// can be handed an error.Canceled that no cancellation point of this task
+    /// delivered.
+    fn debugCancelHandled(self: *AnyTask) void {
+        if (!zio_options.debug_cancel) return;
+        const d = &self.cancel_debug;
+        d.unhandled -|= 1;
+        if (d.unhandled == 0) d.trace = null;
     }
 
     /// The task is about to park on a cancelable wait. If a cancellation was
@@ -641,8 +659,8 @@ pub const AnyTask = struct {
     /// forever. Reports the first occurrence per task.
     fn reportSwallowedCancel(self: *AnyTask) void {
         const d = &self.cancel_debug;
-        if (d.reported or d.exempt > 0) return;
-        const trace = d.trace orelse return;
+        if (d.reported or d.exempt > 0 or d.unhandled == 0) return;
+        const trace = d.trace.?;
         const status: CanceledStatus = @bitCast(self.canceled_status.load(.acquire));
         if (status.pending_errors > 0 or status.shield.active()) return;
         d.reported = true;
@@ -982,7 +1000,6 @@ pub fn spawnTask(
         context_alignment,
         start,
     );
-    errdefer task.destroy();
 
     // +1 ref before the task is reachable by anyone else, to prevent a race
     // where it completes before the caller can take ownership. For a task with
@@ -992,53 +1009,39 @@ pub fn spawnTask(
     // node is in the group's list, a concurrent cancel() can pop it and release,
     // and with no ref of our own that would free the task under us.
     task.awaitable.ref_count.incr();
-    errdefer _ = task.awaitable.ref_count.decr();
 
-    if (group) |g| try registerGroupTask(g, &task.awaitable);
-    errdefer if (group) |g| unregisterGroupTask(g, &task.awaitable);
+    if (group) |g| registerGroupTask(g, &task.awaitable) catch |err| {
+        // Not in the group, so no one else has seen the task.
+        _ = task.awaitable.ref_count.decr();
+        task.destroy();
+        return err;
+    };
 
-    try registerTask(rt, task);
+    registerTask(rt, task) catch |err| {
+        releaseUnstartedTask(&task.awaitable, group);
+        return err;
+    };
 
     return task;
 }
 
-pub const TaskPool = struct {
-    pub const pool_item_size = std.mem.alignForward(usize, @sizeOf(AnyTask) + 128, 128);
-
-    pool: MemoryPoolAligned([pool_item_size]u8, .fromByteUnits(Closure.task_alignment)),
-    mutex: os.Mutex = .init(),
-
-    pub fn init(allocator: std.mem.Allocator) TaskPool {
-        return .{
-            .pool = .init(allocator),
-        };
+/// Drop the spawner's two references to a task that failed to start after
+/// `registerGroupTask` may have made it visible. A concurrent `Group.cancel`
+/// can have popped it from the group and still be canceling it, holding the
+/// group's reference until it releases it, so the task is freed by whoever
+/// drops the last reference rather than destroyed here. Shared with
+/// `spawnBlockingTask`.
+pub fn releaseUnstartedTask(awaitable: *Awaitable, group: ?*Group) void {
+    if (group) |g| {
+        // Drops the group's reference if the node was still in the list;
+        // otherwise the cancel that popped it drops it.
+        unregisterGroupTask(g, awaitable);
+    } else {
+        // The caller's reference; no one else has seen the task.
+        _ = awaitable.ref_count.decr();
     }
-
-    pub fn deinit(self: *TaskPool) void {
-        self.pool.deinit();
-    }
-
-    pub fn alloc(self: *TaskPool, rt: *Runtime, size: usize) ![]align(Closure.task_alignment) u8 {
-        if (size <= pool_item_size) {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            const ptr = try self.pool.create();
-            return ptr;
-        } else {
-            return try rt.allocator.alignedAlloc(u8, .fromByteUnits(Closure.task_alignment), size);
-        }
-    }
-
-    pub fn free(self: *TaskPool, rt: *Runtime, slice: []align(Closure.task_alignment) u8) void {
-        if (slice.len <= pool_item_size) {
-            self.mutex.lock();
-            defer self.mutex.unlock();
-            self.pool.destroy(@ptrCast(slice.ptr));
-        } else {
-            rt.allocator.free(slice);
-        }
-    }
-};
+    awaitable.release();
+}
 
 test "TaskLocal: set/get/clear returns the bound value" {
     const rt = try Runtime.init(std.testing.allocator, .{});

@@ -127,8 +127,17 @@ pub fn zioFileToStd(file: zio_fs.File) Io.File {
 /// streaming path, which routes to the thread pool's blocking I/O. With the
 /// poll backend only an unknown route is rejected, which relies on the
 /// flag-smuggling tri-state, so it is disabled there under `no_hacks`.
+///
+/// Outside a task (`debug_io`, or a plain thread) none of this applies: the op
+/// runs synchronously through `ev.executeBlocking`, which reads and writes at
+/// an explicit offset on any handle. Reporting `Unseekable` there would only
+/// put the reader on the streaming path, whose forward `seekBy` seeks the
+/// kernel position from the logical one and so lands past the target by
+/// whatever the reader still has buffered (#958: std's PDB reader got garbage
+/// and overflowed while symbolizing a trace).
 fn positionalUnsupported(file: Io.File) bool {
     if (comptime builtin.os.tag != .windows) return false;
+    if (runtime_mod.getWaitableTaskOrNull() == null) return false;
     if (comptime ev.backend == .iocp) {
         // Checks the flag directly: under `no_hacks`, `flagsReadRoute` would
         // probe the handle, and only "driven by the loop" matters here.
@@ -1834,53 +1843,32 @@ fn fileSetTimestampsImpl(_: ?*anyopaque, file: Io.File, options: Io.File.SetTime
 }
 
 fn fileLockImpl(_: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!void {
-    if (lock == .none) {
-        fileUnlockImpl(null, file);
-        return;
-    }
-
-    var backoff_ms: u64 = 10;
-    while (true) {
-        if (try fileTryLockImpl(null, file, lock)) return;
-        try runtime_mod.sleep(.fromMilliseconds(backoff_ms));
-        backoff_ms = @min(backoff_ms * 13 / 10, 500);
-    }
+    const f = zio_fs.File.fromFd(stdIoHandleToZio(file.handle));
+    return switch (lock) {
+        .none => f.unlock(),
+        .shared => f.lock(.shared),
+        .exclusive => f.lock(.exclusive),
+    };
 }
 
 fn fileTryLockImpl(_: ?*anyopaque, file: Io.File, lock: Io.File.Lock) Io.File.LockError!bool {
-    const op: os_fs.FileLockOp = switch (lock) {
-        .none => .unlock,
-        .shared => .shared,
-        .exclusive => .exclusive,
+    const f = zio_fs.File.fromFd(stdIoHandleToZio(file.handle));
+    return switch (lock) {
+        .none => {
+            f.unlock();
+            return true;
+        },
+        .shared => f.tryLock(.shared),
+        .exclusive => f.tryLock(.exclusive),
     };
-    while (true) {
-        os_fs.fileLock(stdIoHandleToZio(file.handle), op, .non_blocking) catch |err| switch (err) {
-            error.Interrupted => continue,
-            error.WouldBlock => return false,
-            else => |e| return e,
-        };
-        return true;
-    }
 }
 
 fn fileUnlockImpl(_: ?*anyopaque, file: Io.File) void {
-    while (true) {
-        os_fs.fileLock(stdIoHandleToZio(file.handle), .unlock, .blocking) catch |err| switch (err) {
-            error.Interrupted, error.WouldBlock => continue,
-            else => {},
-        };
-        return;
-    }
+    zio_fs.File.fromFd(stdIoHandleToZio(file.handle)).unlock();
 }
 
 fn fileDowngradeLockImpl(_: ?*anyopaque, file: Io.File) Io.File.DowngradeLockError!void {
-    while (true) {
-        os_fs.fileLockDowngrade(stdIoHandleToZio(file.handle)) catch |err| switch (err) {
-            error.Interrupted, error.WouldBlock => continue,
-            else => return error.Unexpected,
-        };
-        return;
-    }
+    zio_fs.File.fromFd(stdIoHandleToZio(file.handle)).downgradeLock() catch return error.Unexpected;
 }
 
 fn fileRealPathImpl(_: ?*anyopaque, file: Io.File, out_buffer: []u8) Io.File.RealPathError!usize {
@@ -2006,7 +1994,26 @@ fn processEnviron() std.process.Environ {
         return .{ .block = .global };
     }
     if (builtin.link_libc) {
-        const slice = std.mem.sliceTo(std.c.environ, null);
+        const environ = if (builtin.cpu.arch == .x86_64 and builtin.os.tag == .linux and
+            builtin.abi == .gnu and builtin.link_mode == .dynamic)
+        env: {
+            // TODO(zig-0.17): Re-evaluate this workaround with each new Zig
+            // version and drop it once Elf2 no longer leaves environ null, or
+            // once the runtime takes the environment from std.process.Init
+            // (#962). Added in #960.
+
+            // environ is normally set; read it as optional, since the copy
+            // relocation described below can leave it null.
+            const Env = @TypeOf(std.c.environ);
+            if (@as(*const ?Env, @ptrCast(&std.c.environ)).*) |environ| break :env environ;
+
+            // Zig 0.17.1's ELF2 can emit R_X86_64_COPY for environ and leave that copy null.
+            // Looking up __environ by name reaches glibc's initialized pointer in that case.
+            const address = std.c.dlsym(null, "__environ") orelse return .empty;
+            const storage: *const ?Env = @ptrCast(@alignCast(address));
+            break :env storage.* orelse return .empty;
+        } else std.c.environ;
+        const slice = std.mem.sliceTo(environ, null);
         return .{ .block = .{ .slice = @ptrCast(slice) } };
     }
     return .empty;
@@ -3309,6 +3316,34 @@ test "io: debug_io answers process paths without a runtime" {
 
     const cwd_len = try std.process.currentPath(debug_io, &buf);
     try std.testing.expect(cwd_len > 0);
+}
+
+test "io: debug_io reads a file at the offsets a reader seeks to" {
+    // What std's PDB reader does while it symbolizes a trace on Windows
+    // (#958): seek forward past the end of the buffer while part of it is
+    // still unread, then back. It used to land past the target there, by the
+    // unread part of the buffer.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var data: [20_000]u8 = undefined;
+    for (&data, 0..) |*b, i| b.* = @truncate(i *% 7 +% i / 251);
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "seek", .{});
+        defer file.close(std.testing.io);
+        try file.writePositionalAll(std.testing.io, &data, 0);
+    }
+
+    const file = try tmp.dir.openFile(debug_io, "seek", .{});
+    defer file.close(debug_io);
+    var buf: [4096]u8 = undefined;
+    var reader = file.reader(debug_io, &buf);
+    for ([_]usize{ 4096, 8199, 100, 15_000, 15_010, 12 }) |offset| {
+        try reader.seekTo(offset);
+        var got: [16]u8 = undefined;
+        try reader.interface.readSliceAll(&got);
+        try std.testing.expectEqualSlices(u8, data[offset..][0..16], &got);
+    }
 }
 
 test "io: processCurrentPath agrees with the working directory" {
@@ -5320,9 +5355,7 @@ test "io: a cancel taken by a group task run on the caller reaches the caller" {
         canceled: std.atomic.Value(u32) = .init(0),
         canceled_after: bool = false,
 
-        const Padding = [@import("task.zig").TaskPool.pool_item_size]u8;
-
-        fn sleeper(t: *@This(), io: Io, _: Padding) Io.Cancelable!void {
+        fn sleeper(t: *@This(), io: Io) Io.Cancelable!void {
             io.sleep(.fromSeconds(5), .awake) catch |err| {
                 _ = t.canceled.fetchAdd(1, .acq_rel);
                 return err;
@@ -5331,13 +5364,11 @@ test "io: a cancel taken by a group task run on the caller reaches the caller" {
 
         fn worker(t: *@This(), io: Io, alloc: *std.testing.FailingAllocator) Io.Cancelable!void {
             // With no memory for the tasks, the group runs them right here.
-            // They take too much for the task pool, so they are not taken
-            // from its free list, but allocated.
             alloc.fail_index = alloc.alloc_index;
             defer alloc.fail_index = std.math.maxInt(usize);
             var group: Io.Group = .init;
-            group.async(io, sleeper, .{ t, io, undefined });
-            group.async(io, sleeper, .{ t, io, undefined });
+            group.async(io, sleeper, .{ t, io });
+            group.async(io, sleeper, .{ t, io });
             group.await(io) catch |err| {
                 t.canceled_after = true;
                 return err;
@@ -5373,9 +5404,7 @@ test "io: a group task run on the caller leaves a cancel the caller took alone" 
         slept: bool = false,
         canceled_after: bool = false,
 
-        const Padding = [@import("task.zig").TaskPool.pool_item_size]u8;
-
-        fn sleeper(t: *@This(), io: Io, _: Padding) Io.Cancelable!void {
+        fn sleeper(t: *@This(), io: Io) Io.Cancelable!void {
             try io.sleep(.fromMilliseconds(10), .awake);
             t.slept = true;
         }
@@ -5388,7 +5417,7 @@ test "io: a group task run on the caller leaves a cancel the caller took alone" 
             alloc.fail_index = alloc.alloc_index;
             defer alloc.fail_index = std.math.maxInt(usize);
             var group: Io.Group = .init;
-            group.async(io, sleeper, .{ t, io, undefined });
+            group.async(io, sleeper, .{ t, io });
             group.await(io) catch {
                 t.canceled_after = true;
             };

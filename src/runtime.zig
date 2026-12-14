@@ -32,7 +32,6 @@ const setupStackGrowth = @import("coro/stack.zig").setupStackGrowth;
 const cleanupStackGrowth = @import("coro/stack.zig").cleanupStackGrowth;
 
 const AnyTask = @import("task.zig").AnyTask;
-const TaskPool = @import("task.zig").TaskPool;
 const spawnTask = @import("task.zig").spawnTask;
 const finishTask = @import("task.zig").finishTask;
 const spawnBlockingTask = @import("blocking_task.zig").spawnBlockingTask;
@@ -139,6 +138,12 @@ pub const RuntimeOptions = struct {
     thread_pool: ev.ThreadPool.Options = .{},
     stack_pool: StackPoolConfig = .{
         .maximum_size = 8 * 1024 * 1024,
+        // std's panic handler removes the stack growth handler before it
+        // prints the trace, so a panic has to fit in the committed part of the
+        // stack. Printing the trace needs about 96 KiB in Debug and 28 KiB in
+        // release builds, on top of the task's own use. With `zio.debug_io` as
+        // std's debug Io, the rest of the stack is committed before that, so
+        // programs using it can lower this.
         .committed_size = 256 * 1024,
     },
     /// When non-zero, a monitor thread logs the scheduler counters'
@@ -1451,6 +1456,12 @@ pub const Executor = struct {
                 self.pending_cleanup = .none;
                 task.state.store(.{ .tag = .finished }, .release);
                 task.releaseCoro(self.runtime);
+                // This runs in whichever task resumed next, possibly one in the
+                // middle of a wait, and dropping the last reference frees the
+                // task with the runtime's allocator, which may wait on a lock.
+                // Such a wait must block the thread, not park that task.
+                beginNoSuspend();
+                defer endNoSuspend();
                 finishTask(&task.awaitable);
             },
         }
@@ -1565,7 +1576,8 @@ pub fn getThreadRole() ThreadRole {
 ///
 /// Inside a region, waits block the calling thread instead of parking the task
 /// (`getWaitableTaskOrNull` reports no task) and the stderr lock treats the
-/// caller as one that must never wait for a parked holder.
+/// caller as one that must never wait for a parked holder. Switching tasks
+/// inside one, by `yield` or otherwise, trips an assertion.
 ///
 /// **Regions must be exited on the thread that entered them, with no
 /// suspension point in between.** The depth lives on the `Executor`, so a task
@@ -1734,7 +1746,6 @@ pub fn sleep(duration: Duration) Cancelable!void {
 pub const Runtime = struct {
     thread_pool: ev.ThreadPool,
     stack_pool: StackPool,
-    task_pool: TaskPool,
     allocator: Allocator,
     options: RuntimeOptions,
 
@@ -1815,7 +1826,6 @@ pub const Runtime = struct {
             .thread_pool = undefined,
             .main_executor = undefined,
             .stack_pool = .init(options.stack_pool),
-            .task_pool = .init(allocator),
             .resolver = if (options.dns.custom_resolver) dns.Resolver.init(allocator) else null,
         };
         errdefer if (self.resolver) |*r| r.deinit();
@@ -2054,9 +2064,6 @@ pub const Runtime = struct {
 
         // Clean up stack pool
         self.stack_pool.deinit();
-
-        // Clean up task pool
-        self.task_pool.deinit();
 
         if (self.resolver) |*r| r.deinit();
 
@@ -2483,12 +2490,8 @@ test "runtime: spawnBlocking does not leak with a large result" {
     const runtime = try Runtime.init(std.testing.allocator, .{ .thread_pool = .{} });
     defer runtime.deinit();
 
-    // Regression test for a blocking-task refcount leak. A large result forces
-    // TaskPool.alloc down the direct allocator path (size > pool_item_size), so
-    // the leaked allocation is reported by testing.allocator. With a small (e.g.
-    // i32) result the task is pool-allocated and the leak is masked by
-    // pool.deinit freeing the pool's backing buffer -- which is why the existing
-    // smoke test did not catch it.
+    // Regression test for a blocking-task refcount leak, reported by
+    // testing.allocator.
     const blockingWork = struct {
         fn call(x: u8) [4000]u8 {
             return @splat(x);
