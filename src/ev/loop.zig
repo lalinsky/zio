@@ -935,6 +935,56 @@ pub const Loop = struct {
         self.addInternal(completion);
     }
 
+    /// Submit the children of a gather group.
+    fn addGatherChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
+    /// Submit the children of a group canceled before its own submission. Each
+    /// child completes as canceled without starting, and the group completes as
+    /// canceled after the last of them.
+    fn addCanceledChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            _ = c.requestCancel();
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
+    /// Submit the children of a race group. Once a child has completed during
+    /// its own submission, the race is decided: the rest are canceled before
+    /// they start, instead of being submitted only to be canceled by the race.
+    ///
+    /// The children not yet submitted hold the group open, so a submitted
+    /// child is still alive while `next` is non-null. After the last one, the
+    /// group can complete and free them.
+    fn addRaceChildren(self: *Loop, group: *Group) void {
+        var decided = false;
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            if (decided) _ = c.requestCancel();
+            self.addInternal(c);
+            if (!decided and next != null) {
+                decided = switch (c.loadState().phase) {
+                    .completed, .dead => true,
+                    .new, .running => false,
+                };
+            }
+            node = next;
+        }
+    }
+
     fn addInternal(self: *Loop, completion: *Completion) void {
         completion.setLoop(self);
         const old = completion.enterRunning();
@@ -942,11 +992,7 @@ pub const Loop = struct {
             completion.reset();
         }
 
-        if (old.cancel_requested) {
-            // Groups cannot be canceled before submission
-            if (completion.op == .group) {
-                @panic("cannot cancel a group before adding it to the loop");
-            }
+        if (old.cancel_requested and completion.op != .group) {
             completion.setError(error.Canceled);
             self.state.markCompleted(completion);
             return;
@@ -958,17 +1004,18 @@ pub const Loop = struct {
 
                 if (group.remaining.load(.acquire) == 0) {
                     // Empty group - complete immediately
-                    group.c.setResult(.group, {});
-                    self.state.markCompleted(&group.c);
-                } else {
-                    // Add all children to the loop
-                    var node = group.head;
-                    while (node) |n| {
-                        const next = n.next;
-                        const c: *Completion = @fieldParentPtr("group", n);
-                        self.addInternal(c);
-                        node = next;
+                    if (old.cancel_requested) {
+                        group.c.setError(error.Canceled);
+                    } else {
+                        group.c.setResult(.group, {});
                     }
+                    self.state.markCompleted(&group.c);
+                } else if (old.cancel_requested) {
+                    self.addCanceledChildren(group);
+                } else if (group.race.load(.monotonic)) {
+                    self.addRaceChildren(group);
+                } else {
+                    self.addGatherChildren(group);
                 }
                 return;
             },
