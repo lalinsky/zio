@@ -194,16 +194,23 @@ pub const FdTable = struct {
         entry.used &= new;
     }
 
+    /// Remove the directions `dirs` of `entry` from this loop's poller, and the
+    /// entry itself once nothing is left registered. Returns whether the entry
+    /// was removed, which invalidates `entry`.
+    fn dropDirs(self: *FdTable, fd: net.fd_t, entry: *Entry, dirs: Dirs) bool {
+        self.setRegistered(fd, entry, entry.registered & ~dirs);
+        if (entry.registered != 0) return false;
+        _ = self.entries.remove(fdKey(fd));
+        return true;
+    }
+
     /// Drop `fd` for a close. The `Holders` mask bit is already gone.
     fn purge(self: *FdTable, fd: net.fd_t) void {
         self.mutex.lock();
         defer self.mutex.unlock();
         const removed = self.entries.fetchRemove(fdKey(fd)) orelse return;
-        // Closing an fd with ops still parked on it would orphan those
-        // completions (removed here without finishing) and leak their
-        // active/inflight accounting. The contract is that callers cancel or
-        // await outstanding ops before closing the fd; assert it so a
-        // violation surfaces in safe builds rather than silently leaking.
+        // Callers must cancel or await the ops on an fd before closing it;
+        // one still parked here would never be finished.
         std.debug.assert(removed.value.waiting() == 0);
         if (removed.value.registered != 0 and !self.holders.close_drops) {
             _ = self.holders.change_fn(self.poller_fd, fd, removed.value.registered, 0, removed.value.gen);
@@ -350,11 +357,7 @@ pub const Holders = struct {
             // An edge of this registration already harvested by the other loop
             // finds the direction unregistered, no entry, or one of a later
             // registration with another generation, and is ignored.
-            other.setRegistered(fd, entry, entry.registered & ~idle);
-            if (entry.registered == 0) {
-                _ = other.entries.remove(fdKey(fd));
-                mask.* &= ~(@as(u64, 1) << other_index);
-            }
+            if (other.dropDirs(fd, entry, idle)) mask.* &= ~(@as(u64, 1) << other_index);
         }
         return true;
     }
@@ -481,9 +484,7 @@ pub fn park(self: anytype, state: anytype, completion: *Completion, fd: net.fd_t
     const gop = table.entries.getOrPut(table.holders.allocator, fdKey(fd)) catch {
         table.mutex.unlock();
         log.err("fd registration table OOM", .{});
-        Backend.failRegistration(completion, .NOMEM);
-        state.markCompletedFromBackend(completion);
-        return;
+        return failPark(Backend, state, completion, .NOMEM);
     };
     if (!gop.found_existing) {
         gop.value_ptr.* = .{ .gen = table.next_gen, .transient = !isSocketOp(completion.op) };
@@ -497,9 +498,7 @@ pub fn park(self: anytype, state: anytype, completion: *Completion, fd: net.fd_t
         if (err != .SUCCESS) {
             if (entry.registered == 0) _ = table.entries.remove(fdKey(fd));
             table.mutex.unlock();
-            Backend.failRegistration(completion, err);
-            state.markCompletedFromBackend(completion);
-            return;
+            return failPark(Backend, state, completion, err);
         }
         entry.registered |= bit;
     }
@@ -522,12 +521,16 @@ pub fn park(self: anytype, state: anytype, completion: *Completion, fd: net.fd_t
         table.mutex.lock();
         const entry_now = table.entries.getPtr(fdKey(fd)).?;
         entry_now.waiters[@backingInt(dir)].remove(completion);
-        table.setRegistered(fd, entry_now, entry_now.registered & ~bit);
-        if (entry_now.registered == 0) _ = table.entries.remove(fdKey(fd));
+        _ = table.dropDirs(fd, entry_now, bit);
         table.mutex.unlock();
-        Backend.failRegistration(completion, .NOMEM);
-        state.markCompletedFromBackend(completion);
+        failPark(Backend, state, completion, .NOMEM);
     }
+}
+
+/// Finish a completion that could not be parked.
+fn failPark(comptime Backend: type, state: anytype, completion: *Completion, err: E) void {
+    Backend.failRegistration(completion, err);
+    state.markCompletedFromBackend(completion);
 }
 
 /// Handle a readiness event for `fd` on this loop: service the parked
@@ -585,7 +588,10 @@ pub fn onEvent(self: anytype, state: anytype, fd: net.fd_t, gen: Gen, ready: Dir
                             },
                         }
                     }
-                    if (entry.transient) dropIfIdle(table, fd, entry, dir);
+                    // A transient direction goes with its last waiter.
+                    if (entry.transient and waiters.isEmpty()) {
+                        table.setRegistered(fd, entry, entry.registered & ~bit);
+                    }
                 }
             }
         }
@@ -602,15 +608,6 @@ pub fn onEvent(self: anytype, state: anytype, fd: net.fd_t, gen: Gen, ready: Dir
     while (to_finish.pop()) |c| {
         state.markCompletedFromBackend(c);
     }
-}
-
-/// Remove `dir` of a transient registration from the poller once no completion
-/// waits in it. Called with the loop's mutex held; the caller removes the entry
-/// when nothing is left registered.
-fn dropIfIdle(table: *FdTable, fd: net.fd_t, entry: *Entry, dir: Dir) void {
-    const bit = dirBit(dir);
-    if (entry.waiting() & bit != 0 or entry.registered & bit == 0) return;
-    table.setRegistered(fd, entry, entry.registered & ~bit);
 }
 
 /// Detach a completion parked on `fd` in direction `dir` from this loop's
@@ -634,11 +631,9 @@ pub fn detach(self: anytype, target: *Completion, fd: net.fd_t, dir: Dir) bool {
     // its entry can only go away with its last waiter, or when the fd is
     // closed, which the caller must not do with ops still in flight.
     const entry = table.entries.getPtr(fdKey(fd)) orelse return false;
-    entry.waiters[@backingInt(dir)].remove(target);
-    if (entry.transient) {
-        dropIfIdle(table, fd, entry, dir);
-        if (entry.registered == 0) _ = table.entries.remove(fdKey(fd));
-    }
+    const waiters = &entry.waiters[@backingInt(dir)];
+    waiters.remove(target);
+    if (entry.transient and waiters.isEmpty()) _ = table.dropDirs(fd, entry, dirBit(dir));
     return true;
 }
 

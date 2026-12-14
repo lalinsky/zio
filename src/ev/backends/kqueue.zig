@@ -191,9 +191,9 @@ const EVFILT_USER: i16 = switch (builtin.target.os.tag) {
 const NOTE_TRIGGER: u32 = 0x01000000;
 
 // udata of an fd registration: the top two bits are 0b01, telling it apart from
-// the object waits (udata == 0), and the registration's
-// generation is in the low bits. Pollable fds are registered edge-triggered
-// (EV_CLEAR) with the kqueue of each loop that parks on them (see readiness.zig).
+// the object waits (udata == 0), and the registration's generation is in the
+// low bits. Pollable fds are registered edge-triggered (EV_CLEAR) with the
+// kqueue of each loop that parks on them (see readiness.zig).
 const reg_udata_shift = @bitSizeOf(usize) - 2;
 const reg_udata_tag: usize = 1 << reg_udata_shift;
 
@@ -486,22 +486,10 @@ fn addObjectWait(self: *Self, state: *LoopState, completion: *Completion) void {
             .udata = 0,
         });
         if (err != .SUCCESS) {
-            // Nothing watches the object: finish the op as it finishes one
-            // whose registration the kernel refused (for a process that already
-            // exited, ESRCH, by collecting its status).
+            // Nothing watches the object. A process that already exited is
+            // refused with ESRCH, and the op collects its status.
             _ = self.object_waits.remove(key);
-            const event: std.c.Kevent = .{
-                .ident = ident,
-                .filter = filter,
-                .flags = EV_ERROR,
-                .fflags = 0,
-                .data = @backingInt(err),
-                .udata = 0,
-            };
-            switch (checkCompletion(completion, &event)) {
-                .completed => {},
-                .requeue => completion.setError(error.Unexpected),
-            }
+            finishRefused(completion, ident, filter, err);
             state.markCompletedFromBackend(completion);
             return;
         }
@@ -544,10 +532,9 @@ pub const close_drops_registrations = true;
 
 /// Change the directions `fd` is registered for in the kqueue `poller_fd` from
 /// `old` to `new`, adding an EV_CLEAR knote for each new direction and deleting
-/// the knote of each dropped one, from any thread. Applied with an immediate
-/// kevent call rather than through the change buffer, so no change can be left
-/// pending past a close of the fd and then applied to whatever reuses its
-/// number. Called by readiness.zig.
+/// the knote of each dropped one, from any thread. Applied at once, so no
+/// change can be left pending past a close of the fd and then applied to
+/// whatever reuses its number. Called by readiness.zig.
 pub fn changeInterest(poller_fd: i32, fd: NetHandle, old: readiness.Dirs, new: readiness.Dirs, gen: readiness.Gen) readiness.E {
     var changes: [2]std.c.Kevent = undefined;
     var n: usize = 0;
@@ -582,14 +569,19 @@ pub fn changeInterest(poller_fd: i32, fd: NetHandle, old: readiness.Dirs, new: r
     return .SUCCESS;
 }
 
-/// Finish an op that could not be parked because registering its fd failed,
-/// mapping the error as the op maps one reported by an event. Called by
-/// readiness.zig.
+/// Finish an op that could not be parked because registering its fd failed.
+/// Called by readiness.zig.
 pub fn failRegistration(c: *Completion, err: readiness.E) void {
     log.debug("Failed to register fd with kqueue: {}", .{err});
+    finishRefused(c, @intCast(readiness.handleOf(c)), filterForDir(readiness.dirForOp(c)), err);
+}
+
+/// Set the result of an op whose registration the kernel refused with `err`,
+/// mapping the error as the op maps one reported by an event.
+fn finishRefused(c: *Completion, ident: usize, filter: i16, err: net.E) void {
     const event: std.c.Kevent = .{
-        .ident = @intCast(readiness.handleOf(c)),
-        .filter = filterForDir(readiness.dirForOp(c)),
+        .ident = ident,
+        .filter = filter,
         .flags = EV_ERROR,
         .fflags = 0,
         .data = @backingInt(err),
@@ -742,12 +734,8 @@ pub fn cancel(self: *Self, state: *LoopState, target: *Completion) void {
     switch (target.op) {
         .mach_port, .process_wait => self.removeObjectWait(target),
         else => {
-            // Parked in this loop's waiters for the fd. If detach finds the op
-            // already claimed by readiness.onEvent (a callback it ran is
-            // canceling it), it has a natural result, so leave it alone rather
-            // than overwriting it with Canceled and completing it twice. A
-            // socket's registration is left in place, and dropped later if it
-            // goes unused; any other is dropped with its last waiter.
+            // Parked in this loop's waiters for the fd, unless readiness.onEvent
+            // already claimed it and is completing it (see readiness.detach).
             if (!readiness.detach(self, target, readiness.handleOf(target), readiness.dirForOp(target))) return;
             if (target.op == .net_send_file and target.cast(NetSendFile).finishPartial()) {
                 state.markCompletedFromBackend(target);
