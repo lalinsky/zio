@@ -190,10 +190,8 @@ const EVFILT_USER: i16 = switch (builtin.target.os.tag) {
 };
 const NOTE_TRIGGER: u32 = 0x01000000;
 
-const delete_marker: usize = std.math.maxInt(usize);
-
 // udata of an fd registration: the top two bits are 0b01, telling it apart from
-// the object waits (udata == 0) and from delete_marker, and the registration's
+// the object waits (udata == 0), and the registration's
 // generation is in the low bits. Pollable fds are registered edge-triggered
 // (EV_CLEAR) with the kqueue of each loop that parks on them (see readiness.zig).
 const reg_udata_shift = @bitSizeOf(usize) - 2;
@@ -242,7 +240,11 @@ inflight: usize = 0,
 kqueue_fd: i32 = -1,
 waker_ident: usize = undefined,
 object_waits: std.AutoHashMapUnmanaged(u64, ObjectWait) = .empty,
-change_buffer: std.ArrayList(std.c.Kevent) = .empty,
+/// The boot wall timer's pending ADD or DELETE, passed to the next poll's
+/// kevent call. It is the only change ever deferred to the poll: every other
+/// registration is applied at once. One change always has an event slot for its
+/// error, so a refused one cannot fail the whole call. Darwin only.
+wall_change: ?std.c.Kevent = null,
 events: []std.c.Kevent,
 /// Currently-armed absolute deadline (ns in the boot epoch) for the boot
 /// EVFILT_TIMER, or null if disarmed. Darwin only.
@@ -263,9 +265,6 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
 
     const events = try allocator.alloc(std.c.Kevent, queue_size);
     errdefer allocator.free(events);
-
-    var change_buffer = try std.ArrayList(std.c.Kevent).initCapacity(allocator, queue_size);
-    errdefer change_buffer.deinit(allocator);
 
     // Use address of self as unique waker ident
     const waker_ident = @intFromPtr(self);
@@ -294,7 +293,6 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
         .fds = fds,
         .kqueue_fd = kqueue_fd,
         .waker_ident = waker_ident,
-        .change_buffer = change_buffer,
         .events = events,
     };
 
@@ -303,7 +301,6 @@ pub fn init(self: *Self, allocator: std.mem.Allocator, queue_size: u16, shared_s
 
 pub fn deinit(self: *Self) void {
     self.object_waits.deinit(self.allocator);
-    self.change_buffer.deinit(self.allocator);
     self.allocator.free(self.events);
     // Before closing the kqueue: once released, no close on another thread can
     // reach this loop's registrations.
@@ -352,16 +349,9 @@ pub fn syncWallTimer(self: *Self, clock: Clock, deadline: ?u64) bool {
 
 fn armWall(self: *Self, deadline: ?u64) bool {
     if (self.wall_armed == deadline) return true; // unchanged (incl. both null)
-    // reserveChange only fails on OOM: the change buffer grows and is reused
-    // across polls (clearRetainingCapacity), so there's no "full" condition like
-    // io_uring's fixed SQ ring. On OOM while arming a pending deadline, report
-    // failure so the loop folds this clock into the capped poll timeout and
-    // retries next scan. A failed disarm has no pending deadline to fold, so
-    // report success and let the stale one-shot wake harmlessly / retry later.
-    const change = self.reserveChange() catch {
-        log.err("kqueue: failed to reserve change buffer slot for wall timer", .{});
-        return deadline == null;
-    };
+    // A later change replaces a pending one: an ADD replaces the knote's
+    // deadline, and a DELETE that finds no knote fails harmlessly.
+    var change: std.c.Kevent = undefined;
     if (deadline) |d| {
         // A relative interval on the continuous timebase: XNU computes the
         // deadline with clock_continuoustime_interval_to_deadline and arms the
@@ -384,7 +374,7 @@ fn armWall(self: *Self, deadline: ?u64) bool {
         const now_ns = time.now(.boot).toNanoseconds();
         const fflags: u32 = std.c.NOTE.NSECONDS | std.c.NOTE.MACH_CONTINUOUS_TIME;
         const data: isize = @intCast(if (d > now_ns) d - now_ns else 0);
-        change.* = .{
+        change = .{
             .ident = WALL_BOOT_IDENT,
             .filter = std.c.EVFILT.TIMER,
             .flags = std.c.EV.ADD | std.c.EV.ONESHOT,
@@ -393,7 +383,7 @@ fn armWall(self: *Self, deadline: ?u64) bool {
             .udata = 0,
         };
     } else {
-        change.* = .{
+        change = .{
             .ident = WALL_BOOT_IDENT,
             .filter = std.c.EVFILT.TIMER,
             .flags = std.c.EV.DELETE,
@@ -402,6 +392,7 @@ fn armWall(self: *Self, deadline: ?u64) bool {
             .udata = 0,
         };
     }
+    self.wall_change = change;
     self.wall_armed = deadline;
     return true;
 }
@@ -429,8 +420,24 @@ fn getFflags(completion: *Completion) u32 {
     };
 }
 
-fn reserveChange(self: *Self) !*std.c.Kevent {
-    return self.change_buffer.addOne(self.allocator);
+/// Apply one change to the kqueue at once and return its errno, so a refused
+/// registration is reported to the op that asked for it.
+fn applyChange(self: *Self, change: std.c.Kevent) net.E {
+    var changes = [1]std.c.Kevent{change};
+    changes[0].flags |= std.c.EV.RECEIPT;
+    var receipts: [1]std.c.Kevent = undefined;
+    while (true) {
+        const rc = std.c.kevent(self.kqueue_fd, &changes, 1, &receipts, 1, null);
+        switch (posix.errno(rc)) {
+            .SUCCESS => break,
+            .INTR => continue,
+            else => |err| return err,
+        }
+    }
+    // With EV_RECEIPT the change always comes back with EV_ERROR set and its
+    // errno (or 0) in `data`.
+    std.debug.assert(receipts[0].flags & EV_ERROR != 0);
+    return @fromBackingInt(@intCast(receipts[0].data));
 }
 
 fn addObjectWait(self: *Self, state: *LoopState, completion: *Completion) void {
@@ -449,21 +456,35 @@ fn addObjectWait(self: *Self, state: *LoopState, completion: *Completion) void {
     };
 
     if (!gop.found_existing) {
-        gop.value_ptr.* = .{ .completions = .{} };
-        const change = self.reserveChange() catch {
-            _ = self.object_waits.remove(key);
-            completion.setError(error.Unexpected);
-            state.markCompletedFromBackend(completion);
-            return;
-        };
-        change.* = .{
+        const err = self.applyChange(.{
             .ident = ident,
             .filter = filter,
             .flags = std.c.EV.ADD | std.c.EV.ENABLE,
             .fflags = getFflags(completion),
             .data = 0,
             .udata = 0,
-        };
+        });
+        if (err != .SUCCESS) {
+            // Nothing watches the object: finish the op as it finishes one
+            // whose registration the kernel refused (for a process that already
+            // exited, ESRCH, by collecting its status).
+            _ = self.object_waits.remove(key);
+            const event: std.c.Kevent = .{
+                .ident = ident,
+                .filter = filter,
+                .flags = EV_ERROR,
+                .fflags = 0,
+                .data = @backingInt(err),
+                .udata = 0,
+            };
+            switch (checkCompletion(completion, &event)) {
+                .completed => {},
+                .requeue => completion.setError(error.Unexpected),
+            }
+            state.markCompletedFromBackend(completion);
+            return;
+        }
+        gop.value_ptr.* = .{ .completions = .{} };
     }
 
     gop.value_ptr.completions.push(completion);
@@ -478,19 +499,18 @@ fn removeObjectWait(self: *Self, completion: *Completion) void {
     _ = entry.completions.remove(completion);
 
     if (entry.completions.head == null) {
-        const change = self.reserveChange() catch {
-            _ = self.object_waits.remove(key);
-            return;
-        };
-        change.* = .{
+        _ = self.object_waits.remove(key);
+        // Deleting the knote also drops an event of it that is already
+        // pending. It fails with ENOENT once the kernel dropped the knote
+        // itself (a process's knote goes with its exit), which is fine.
+        _ = self.applyChange(.{
             .ident = ident,
             .filter = filter,
             .flags = std.c.EV.DELETE,
             .fflags = 0,
             .data = 0,
-            .udata = delete_marker,
-        };
-        _ = self.object_waits.remove(key);
+            .udata = 0,
+        });
     }
 }
 
@@ -735,7 +755,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         break :blk &timeout_spec;
     } else null;
 
-    const changes = self.change_buffer.items;
+    const changes: []const std.c.Kevent = if (self.wall_change) |*change| change[0..1] else &.{};
     const rc = std.c.kevent(
         self.kqueue_fd,
         changes.ptr,
@@ -749,7 +769,7 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         .INTR => 0, // Interrupted by signal, no events
         else => |err| return unexpectedError(err),
     };
-    self.change_buffer.clearRetainingCapacity();
+    self.wall_change = null;
 
     if (n == 0) {
         return true; // Timed out
@@ -772,14 +792,14 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
             // EV_ERROR surfaces a changelist (ADD/DELETE) failure with errno in
             // event.data; no timer actually fired, so don't report a timeout.
             if (event.flags & EV_ERROR != 0) {
+                // A DELETE that replaced a pending ADD finds no knote.
+                if (event.data == @backingInt(net.E.NOENT)) continue;
                 log.err("kqueue: EVFILT_TIMER registration failed (ident={}): errno {}", .{ event.ident, event.data });
                 continue;
             }
             wall_fired = true;
             continue;
         }
-
-        if (event.udata == delete_marker) continue;
 
         // Registered fds: the filter tells us the direction; ERR/EOF is
         // delivered to the waiter, which surfaces it via its syscall.
