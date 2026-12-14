@@ -161,6 +161,11 @@ All notable changes to this project will be documented in this file.
   `ev.PipePoll.Error`; other refusals fail with the error for their errno. A write poll on
   a pipe whose read end is closed is still reported as ready.
 
+- Fixed the event loop on macOS and BSD failing every poll with `error.Unexpected` once
+  more process waits were refused in one poll than its event list holds. Process and Mach
+  port waits are now registered when they are submitted, and each refusal is reported to
+  its own wait.
+
 - Fixed Windows terminating the process right after delivering a `terminate` signal, before
   the waiting task could clean up.
 
