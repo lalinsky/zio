@@ -946,11 +946,23 @@ pub const Loop = struct {
         }
     }
 
+    /// Submit the children of a group canceled before its own submission. Each
+    /// child completes as canceled without starting, and the group completes as
+    /// canceled after the last of them.
+    fn addCanceledChildren(self: *Loop, group: *Group) void {
+        var node = group.head;
+        while (node) |n| {
+            const next = n.next;
+            const c: *Completion = @fieldParentPtr("group", n);
+            _ = c.requestCancel();
+            self.addInternal(c);
+            node = next;
+        }
+    }
+
     /// Submit the children of a race group. Once a child has completed during
     /// its own submission, the race is decided: the rest are canceled before
     /// they start, instead of being submitted only to be canceled by the race.
-    /// A child group cannot take a cancel before its submission, so it is
-    /// submitted and canceled by the race.
     ///
     /// The children not yet submitted hold the group open, so a submitted
     /// child is still alive while `next` is non-null. After the last one, the
@@ -961,7 +973,7 @@ pub const Loop = struct {
         while (node) |n| {
             const next = n.next;
             const c: *Completion = @fieldParentPtr("group", n);
-            if (decided and c.op != .group) _ = c.requestCancel();
+            if (decided) _ = c.requestCancel();
             self.addInternal(c);
             if (!decided and next != null) {
                 decided = switch (c.loadState().phase) {
@@ -980,11 +992,7 @@ pub const Loop = struct {
             completion.reset();
         }
 
-        if (old.cancel_requested) {
-            // Groups cannot be canceled before submission
-            if (completion.op == .group) {
-                @panic("cannot cancel a group before adding it to the loop");
-            }
+        if (old.cancel_requested and completion.op != .group) {
             completion.setError(error.Canceled);
             self.state.markCompleted(completion);
             return;
@@ -996,8 +1004,14 @@ pub const Loop = struct {
 
                 if (group.remaining.load(.acquire) == 0) {
                     // Empty group - complete immediately
-                    group.c.setResult(.group, {});
+                    if (old.cancel_requested) {
+                        group.c.setError(error.Canceled);
+                    } else {
+                        group.c.setResult(.group, {});
+                    }
                     self.state.markCompleted(&group.c);
+                } else if (old.cancel_requested) {
+                    self.addCanceledChildren(group);
                 } else if (group.race.load(.monotonic)) {
                     self.addRaceChildren(group);
                 } else {
