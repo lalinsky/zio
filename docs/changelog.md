@@ -70,13 +70,6 @@ All notable changes to this project will be documented in this file.
   it, so its I/O completes on the waiting task's executor instead of always on the executor
   that first waited on the socket.
 
-- In the low-level `ev` API on Linux (epoll), macOS and BSD, `FileWriteStreaming` on a pipe
-  now writes right away and waits for the pipe to become writable only when it is full,
-  saving a poll on every write that fits. A write to a pipe whose read end is closed now
-  raises `SIGPIPE`, as it already did with io_uring, instead of failing with
-  `error.BrokenPipe` without writing. `Runtime` handles `SIGPIPE` for you; programs that
-  use `ev.Loop` without a `Runtime` must ignore or handle it themselves.
-
 - In the low-level `ev` API, a loop sharing a group on Linux (epoll), macOS and BSD no longer
   keeps running while only other loops of the group have I/O in flight.
 
