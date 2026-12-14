@@ -120,25 +120,27 @@ test "ProcessWait: cancel a wait, then wait again for the same process" {
     defer tp.stop();
 
     const io = std.testing.io;
-    var child = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "sleep 30" } });
+    // Long enough to outlive the canceled wait, short enough to wait out: it
+    // is not killed, since a kill takes up to the sleep's length on NetBSD.
+    var child = try std.process.spawn(io, .{ .argv = &.{ "sh", "-c", "sleep 1" } });
     defer if (child.id != null) child.kill(io);
 
     // The first wait's registration is dropped by the cancel; the second one
-    // registers the process again and sees it end.
+    // registers the still running process again and sees it end.
     var first = ProcessWait.init(child.id.?);
     loop.add(&first.c);
     loop.cancel(&first.c);
     try loop.run();
     try std.testing.expectError(error.Canceled, first.getResult());
 
-    try std.testing.expectEqual(0, std.c.kill(child.id.?, std.posix.SIG.KILL));
     var second = ProcessWait.init(child.id.?);
     loop.add(&second.c);
     try loop.run();
 
     const result = try second.getResult();
     child.id = null;
-    try std.testing.expectEqual(@as(u8, @backingInt(std.posix.SIG.KILL)), result.signal);
+    try std.testing.expectEqual(0, result.code);
+    try std.testing.expectEqual(null, result.signal);
 }
 
 test "ProcessWait: more refused registrations than the event list holds all fail" {
