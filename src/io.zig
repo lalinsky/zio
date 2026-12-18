@@ -46,6 +46,7 @@ const os_fs = @import("os/fs.zig");
 const zio_fs = @import("fs.zig");
 const os_posix = @import("os/posix.zig");
 const os_process = @import("os/process.zig");
+const os_thread = @import("os/thread.zig");
 const process_impl = @import("process.zig");
 const zio_net = @import("net.zig");
 const zio_dns = @import("dns/root.zig");
@@ -59,7 +60,27 @@ const zio_options = @import("options.zig").options;
 /// the caller more than std.Io's reader/writer is prepared to handle.
 const max_iovecs_len = 8;
 
-pub const debug_io: Io = .{ .userdata = null, .vtable = &vtable };
+/// For `pub const std_options_debug_io = zio.debug_io` in the root module.
+///
+/// Logging and printing (`std.log`, `std.debug.print`, the stderr lock and the
+/// writes made under it) suspend the calling task like any other I/O.
+/// Everything else blocks the calling thread: file and process operations run
+/// as plain system calls and a contended `std.Io.Mutex` waits on the thread, so
+/// a lock taken through it must not be held across logging or any other point
+/// where the task can suspend. Sockets cannot be opened through it, nothing
+/// runs concurrently, and operations take no timeout.
+///
+/// std holds its own locks across these calls, the one around debug info for
+/// example, and takes them from places that cannot suspend, like an allocator
+/// capturing a stack trace while the runtime frees a task. A holder that
+/// suspended there would be waited on by the very thread that has to resume it.
+pub const debug_io: Io = .{ .userdata = null, .vtable = &debug_vtable };
+
+/// zio's `std.Io` with no runtime behind it: an operation suspends when called
+/// from a task and blocks the thread otherwise. For code that needs a `std.Io`
+/// and has no `Runtime` at hand. Nothing can be spawned through it: `async`
+/// runs the function inline and `concurrent` fails.
+pub const ambient_io: Io = .{ .userdata = null, .vtable = &vtable };
 
 /// Read the streaming route cached in `file`'s flags.
 ///
@@ -304,6 +325,123 @@ pub const vtable: Io.VTable = .{
     .netInterfaceName = netInterfaceNameImpl,
     .netLookup = netLookupImpl,
 };
+
+/// The vtable of `debug_io`: `vtable` with every entry run in a no-suspend
+/// region, apart from the ones set by name below.
+const debug_vtable: Io.VTable = blk: {
+    @setEvalBranchQuota(10_000);
+    var result: Io.VTable = undefined;
+    for (@typeInfo(Io.VTable).@"struct".field_names) |name| {
+        @field(result, name) = if (std.mem.startsWith(u8, name, "net"))
+            @field(Io.failing.vtable, name)
+        else
+            blocking(@field(vtable, name));
+    }
+
+    // std has no failing version of these two, and a socket opened through
+    // another `Io` can end up here.
+    result.netClose = blocking(vtable.netClose);
+    result.netInterfaceName = blocking(vtable.netInterfaceName);
+
+    // These run the caller's function, which must not happen in a region.
+    // Without a runtime behind `userdata` they run it inline.
+    result.async = vtable.async;
+    result.groupAsync = vtable.groupAsync;
+
+    result.concurrent = Io.failing.vtable.concurrent;
+    result.await = Io.failing.vtable.await;
+    result.cancel = Io.failing.vtable.cancel;
+    result.groupConcurrent = Io.failing.vtable.groupConcurrent;
+    result.groupAwait = Io.failing.vtable.groupAwait;
+    result.groupCancel = Io.failing.vtable.groupCancel;
+    result.batchAwaitConcurrent = debugBatchAwaitConcurrentImpl;
+    result.sleep = debugSleepImpl;
+
+    // The stderr lock is the one lock a task may hold while suspended (see
+    // stderr.zig), and the writer it hands out is bound to `vtable`.
+    result.lockStderr = vtable.lockStderr;
+    result.tryLockStderr = vtable.tryLockStderr;
+    result.unlockStderr = vtable.unlockStderr;
+
+    // These never wait.
+    result.crashHandler = vtable.crashHandler;
+    result.recancel = vtable.recancel;
+    result.swapCancelProtection = vtable.swapCancelProtection;
+    result.checkCancel = vtable.checkCancel;
+    result.futexWake = vtable.futexWake;
+
+    break :blk result;
+};
+
+/// Waiting for the first of several operations, or for one with a timeout,
+/// takes the event loop.
+fn debugBatchAwaitConcurrentImpl(_: ?*anyopaque, _: *Io.Batch, _: Io.Timeout) Io.Batch.AwaitConcurrentError!void {
+    return error.ConcurrencyUnavailable;
+}
+
+/// A zero-length sleep is a yield, and switching tasks inside a no-suspend
+/// region is not allowed, so it only yields the thread.
+fn debugSleepImpl(userdata: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+    if (timeout == .duration and timeout.duration.raw.nanoseconds <= 0) {
+        return os_thread.yield();
+    }
+    runtime_mod.beginNoSuspend();
+    defer runtime_mod.endNoSuspend();
+    return sleepImpl(userdata, timeout);
+}
+
+/// Wrap a vtable entry so that it runs in a no-suspend region: every wait
+/// inside it blocks the calling thread instead of suspending the task.
+fn blocking(comptime impl: anytype) @TypeOf(impl) {
+    const info = @typeInfo(@typeInfo(@TypeOf(impl)).pointer.child).@"fn";
+    const P = info.param_types;
+    const R = info.return_type.?;
+    return switch (P.len) {
+        1 => &struct {
+            fn call(a: P[0].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a);
+            }
+        }.call,
+        2 => &struct {
+            fn call(a: P[0].?, b: P[1].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a, b);
+            }
+        }.call,
+        3 => &struct {
+            fn call(a: P[0].?, b: P[1].?, c: P[2].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a, b, c);
+            }
+        }.call,
+        4 => &struct {
+            fn call(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a, b, c, d);
+            }
+        }.call,
+        5 => &struct {
+            fn call(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?, e: P[4].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a, b, c, d, e);
+            }
+        }.call,
+        6 => &struct {
+            fn call(a: P[0].?, b: P[1].?, c: P[2].?, d: P[3].?, e: P[4].?, f: P[5].?) R {
+                runtime_mod.beginNoSuspend();
+                defer runtime_mod.endNoSuspend();
+                return impl(a, b, c, d, e, f);
+            }
+        }.call,
+        else => @compileError("add a case for vtable entries with this many parameters"),
+    };
+}
 
 // ---------------------------------------------------------------------------
 // VTable stubs. Every function below is intentionally a `@panic("TODO: …")`.
@@ -3134,9 +3272,10 @@ test "Runtime.fromIo answers null for a std.Io from another backend" {
     try std.testing.expectEqual(null, Runtime.fromIo(foreign));
 }
 
-test "Runtime.fromIo answers null for debug_io" {
-    // zio's own vtable, but no runtime behind it: the userdata check is what
-    // stops this from being cast into a *Runtime.
+test "Runtime.fromIo answers null for an Io with no runtime behind it" {
+    // zio's own vtable: the userdata check is what stops this from being cast
+    // into a *Runtime.
+    try std.testing.expectEqual(null, Runtime.fromIo(ambient_io));
     try std.testing.expectEqual(null, Runtime.fromIo(debug_io));
 }
 
@@ -3344,6 +3483,86 @@ test "io: debug_io reads a file at the offsets a reader seeks to" {
         try reader.interface.readSliceAll(&got);
         try std.testing.expectEqualSlices(u8, data[offset..][0..16], &got);
     }
+}
+
+test "io: debug_io file operations block the thread instead of suspending the task" {
+    // std opens the executable through debug_io while it holds its debug info
+    // lock, and an allocator capturing a stack trace takes that lock from
+    // the cleanup of a finished task, which cannot suspend (#993). A task that
+    // suspended in the open would never be resumed.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        const file = try tmp.dir.createFile(std.testing.io, "file", .{});
+        file.close(std.testing.io);
+    }
+
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const S = struct {
+        fn other(ran: *bool) void {
+            ran.* = true;
+        }
+
+        fn opener(r: *Runtime, dir: Io.Dir) !void {
+            // Queued behind this task, so it runs as soon as this one suspends.
+            var ran = false;
+            var handle = try r.spawn(other, .{&ran});
+            defer handle.join();
+
+            const file = try dir.openFile(debug_io, "file", .{});
+            var buf: [16]u8 = undefined;
+            _ = try file.readPositionalAll(debug_io, &buf, 0);
+            file.close(debug_io);
+
+            try std.testing.expect(!ran);
+        }
+    };
+
+    var handle = try rt.spawn(S.opener, .{ rt, tmp.dir });
+    try handle.join();
+}
+
+test "io: debug_io has no networking, concurrency or timeouts" {
+    const addr = try Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    try std.testing.expectError(error.NetworkDown, addr.listen(debug_io, .{}));
+
+    const S = struct {
+        fn noop() void {}
+    };
+    try std.testing.expectError(error.ConcurrencyUnavailable, debug_io.concurrent(S.noop, .{}));
+
+    var buf: [1]u8 = undefined;
+    var data: [1][]u8 = .{&buf};
+    try std.testing.expectError(error.ConcurrencyUnavailable, debug_io.operateTimeout(.{ .file_read_streaming = .{
+        .file = .stdin(),
+        .data = &data,
+    } }, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }));
+}
+
+test "io: debug_io yields and sleeps in a task without switching tasks" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const S = struct {
+        fn other(ran: *bool) void {
+            ran.* = true;
+        }
+
+        fn sleeper(r: *Runtime) !void {
+            var ran = false;
+            var handle = try r.spawn(other, .{&ran});
+            defer handle.join();
+
+            try debug_io.sleep(.zero, .awake);
+            try debug_io.sleep(.fromMilliseconds(1), .awake);
+            try std.testing.expect(!ran);
+        }
+    };
+
+    var handle = try rt.spawn(S.sleeper, .{rt});
+    try handle.join();
 }
 
 test "io: processCurrentPath agrees with the working directory" {

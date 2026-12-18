@@ -1567,9 +1567,10 @@ pub fn getThreadRole() ThreadRole {
 ///
 /// **Internal to the runtime, and not exported from `zio`.** This is for code
 /// that runs the scheduler itself -- the event loop, the paths that submit to
-/// it, the crash handler. Ordinary code, including code that logs or writes to
-/// stderr from a task, needs none of it: a task parks like it does for any
-/// other I/O and everything works. `Executor.loopAdd`/`loopCancel`/
+/// it, the crash handler -- and for the operations of `zio.debug_io` other than
+/// logging (see `io.debug_io`). Ordinary code, including code that logs or
+/// writes to stderr from a task, needs none of it: a task parks like it does
+/// for any other I/O and everything works. `Executor.loopAdd`/`loopCancel`/
 /// `loopSetTimer` and `loopClearTimer` already wrap the loop entry points, so
 /// even inside the runtime this is only for scheduler code that reaches stderr
 /// some other way.

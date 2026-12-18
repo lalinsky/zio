@@ -9,8 +9,9 @@
 //! sink and may park while holding it: a task leaves its executor free to run
 //! whoever it waits on, a plain thread blocks without stopping the runtime.
 //!
-//! A no-suspend caller (the run loop, a `loopAdd`/`loopCancel` region, the
-//! crash handler, and runtime machinery; see `runtime.ThreadRole`)
+//! A no-suspend caller (the run loop, a `loopAdd`/`loopCancel` region, a
+//! `debug_io` operation other than these, the crash handler, and runtime
+//! machinery; see `runtime.ThreadRole`)
 //! must not park and must never wait for a holder that can. It still prefers
 //! the user sink, so that output stays in one stream whenever possible:
 //!
@@ -49,7 +50,8 @@ const Cancelable = @import("common.zig").Cancelable;
 const runtime = @import("runtime.zig");
 const zio_fs = @import("fs.zig");
 const os_fs = @import("os/fs.zig");
-const zioFileToStd = @import("io.zig").zioFileToStd;
+const zio_io = @import("io.zig");
+const zioFileToStd = zio_io.zioFileToStd;
 
 /// Who holds a sink. The distinction matters because only a task can park
 /// while holding one, and because a task keeps its identity when it migrates
@@ -612,6 +614,19 @@ test "stderr lock: a task waits for another task and is handed the lock" {
 
     try std.testing.expectEqual([2]u8{ 1, 2 }, shared.order);
     try std.testing.expect(shared.l.owner == null);
+}
+
+test "stderr lock: debug_io takes the user sink as the task, with a writer that suspends" {
+    const rt = try runtime.Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    const debug_io = zio_io.debug_io;
+    const locked = try debug_io.lockStderr(&.{}, .no_color);
+    defer debug_io.unlockStderr();
+
+    try std.testing.expectEqual(Holder.task, std.meta.activeTag(user_sink.lock.owner.?));
+    try std.testing.expect(locked.file_writer == &user_sink.writer);
+    try std.testing.expect(locked.file_writer.io.vtable == zio_io.ambient_io.vtable);
 }
 
 test "stderr lock: unlock drops the caller's buffer after a failed write" {
