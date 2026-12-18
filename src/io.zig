@@ -79,7 +79,8 @@ pub const debug_io: Io = .{ .userdata = null, .vtable = &debug_vtable };
 /// zio's `std.Io` with no runtime behind it: an operation suspends when called
 /// from a task and blocks the thread otherwise. For code that needs a `std.Io`
 /// and has no `Runtime` at hand. Nothing can be spawned through it: `async`
-/// runs the function inline and `concurrent` fails.
+/// runs the function inline, and `concurrent`, waiting on a batch of several
+/// operations and host name lookups fail.
 pub const ambient_io: Io = .{ .userdata = null, .vtable = &vtable };
 
 /// Read the streaming route cached in `file`'s flags.
@@ -892,6 +893,7 @@ fn batchAwaitConcurrentImpl(userdata: ?*anyopaque, batch: *Io.Batch, timeout: Io
     // Nothing to do if no submissions and nothing pending
     if (batch.submitted.head == .none and batch.pending.head == .none) return;
 
+    if (userdata == null) return error.ConcurrencyUnavailable;
     const rt, _ = decodeUserdata(userdata);
 
     // Get or create batch state (stored in batch.userdata)
@@ -3199,6 +3201,10 @@ fn netLookupImpl(
     resolved: *Io.Queue(Io.net.HostName.LookupResult),
     options: Io.net.HostName.LookupOptions,
 ) Io.net.HostName.LookupError!void {
+    if (userdata == null) {
+        resolved.close(ambient_io);
+        return error.NetworkDown;
+    }
     const rt, _ = decodeUserdata(userdata);
     const io = fromRuntime(rt, .regular);
     defer resolved.close(io);
@@ -3539,6 +3545,26 @@ test "io: debug_io has no networking, concurrency or timeouts" {
         .file = .stdin(),
         .data = &data,
     } }, .{ .duration = .{ .raw = .fromMilliseconds(1), .clock = .awake } }));
+}
+
+test "io: ambient_io fails what needs a runtime" {
+    const S = struct {
+        fn noop() void {}
+    };
+    try std.testing.expectError(error.ConcurrencyUnavailable, ambient_io.concurrent(S.noop, .{}));
+
+    var bufs: [2][1]u8 = undefined;
+    var data: [2][1][]u8 = .{ .{&bufs[0]}, .{&bufs[1]} };
+    var storage: [2]Io.Operation.Storage = undefined;
+    var batch = Io.Batch.init(&storage);
+    _ = batch.add(.{ .file_read_streaming = .{ .file = .stdin(), .data = &data[0] } });
+    _ = batch.add(.{ .file_read_streaming = .{ .file = .stdin(), .data = &data[1] } });
+    try std.testing.expectError(error.ConcurrencyUnavailable, batch.awaitConcurrent(ambient_io, .none));
+
+    var queue_buf: [16]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&queue_buf);
+    const host = try Io.net.HostName.init("localhost");
+    try std.testing.expectError(error.NetworkDown, Io.net.HostName.lookup(host, ambient_io, &queue, .{ .port = 80 }));
 }
 
 test "io: debug_io yields and sleeps in a task without switching tasks" {
