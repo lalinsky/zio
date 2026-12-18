@@ -79,8 +79,8 @@ pub const debug_io: Io = .{ .userdata = null, .vtable = &debug_vtable };
 /// zio's `std.Io` with no runtime behind it: an operation suspends when called
 /// from a task and blocks the thread otherwise. For code that needs a `std.Io`
 /// and has no `Runtime` at hand. Nothing can be spawned through it: `async`
-/// runs the function inline, and `concurrent`, waiting on a batch of several
-/// operations and host name lookups fail.
+/// runs the function inline, and `concurrent` and waiting on a batch of
+/// several operations fail.
 pub const ambient_io: Io = .{ .userdata = null, .vtable = &vtable };
 
 /// Read the streaming route cached in `file`'s flags.
@@ -3196,17 +3196,13 @@ fn netInterfaceNameImpl(_: ?*anyopaque, interface: Io.net.Interface) Io.net.Inte
 }
 
 fn netLookupImpl(
-    userdata: ?*anyopaque,
+    _: ?*anyopaque,
     host_name: Io.net.HostName,
     resolved: *Io.Queue(Io.net.HostName.LookupResult),
     options: Io.net.HostName.LookupOptions,
 ) Io.net.HostName.LookupError!void {
-    if (userdata == null) {
-        resolved.close(ambient_io);
-        return error.NetworkDown;
-    }
-    const rt, _ = decodeUserdata(userdata);
-    const io = fromRuntime(rt, .regular);
+    // The queue only waits and wakes through its `Io`, which takes no runtime.
+    const io = ambient_io;
     defer resolved.close(io);
 
     // Sized for the largest answer the resolver can return: both families
@@ -3560,11 +3556,25 @@ test "io: ambient_io fails what needs a runtime" {
     _ = batch.add(.{ .file_read_streaming = .{ .file = .stdin(), .data = &data[0] } });
     _ = batch.add(.{ .file_read_streaming = .{ .file = .stdin(), .data = &data[1] } });
     try std.testing.expectError(error.ConcurrencyUnavailable, batch.awaitConcurrent(ambient_io, .none));
+}
 
-    var queue_buf: [16]Io.net.HostName.LookupResult = undefined;
-    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&queue_buf);
-    const host = try Io.net.HostName.init("localhost");
-    try std.testing.expectError(error.NetworkDown, Io.net.HostName.lookup(host, ambient_io, &queue, .{ .port = 80 }));
+test "io: ambient_io netLookup resolves numeric IPv4" {
+    const host: Io.net.HostName = try .init("127.0.0.1");
+    var buf: [32]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+    try Io.net.HostName.lookup(host, ambient_io, &queue, .{ .port = 8080 });
+
+    var got_address = false;
+    while (queue.getOneUncancelable(ambient_io)) |entry| switch (entry) {
+        .address => |addr| {
+            try std.testing.expectEqual(8080, addr.getPort());
+            got_address = true;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
+    try std.testing.expect(got_address);
 }
 
 test "io: debug_io yields and sleeps in a task without switching tasks" {
