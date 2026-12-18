@@ -25,7 +25,7 @@ const Timeout = @import("time.zig").Timeout;
 
 pub const Handle = os.fs.fd_t;
 
-/// zio's std.Io integration. Imported for `debug_io` and `zioFileToStd`; the
+/// zio's std.Io integration. Imported for `ambient_io` and `zioFileToStd`; the
 /// mutual fs<->io import is fine (no comptime cycle).
 const zio_io = @import("io.zig");
 const runtime_mod = @import("runtime.zig");
@@ -1756,12 +1756,12 @@ pub const File = struct {
     /// suspends on the current task's loop when called from a zio task, and runs
     /// synchronously otherwise.
     pub fn stdReader(self: File, buffer: []u8) std.Io.File.Reader {
-        return zio_io.zioFileToStd(self).reader(zio_io.debug_io, buffer);
+        return zio_io.zioFileToStd(self).reader(zio_io.ambient_io, buffer);
     }
 
     /// Like `stdReader`, but returns a `std.Io.File.Writer`.
     pub fn stdWriter(self: File, buffer: []u8) std.Io.File.Writer {
-        return zio_io.zioFileToStd(self).writer(zio_io.debug_io, buffer);
+        return zio_io.zioFileToStd(self).writer(zio_io.ambient_io, buffer);
     }
 };
 

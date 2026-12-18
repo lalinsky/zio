@@ -24,6 +24,9 @@ All notable changes to this project will be documented in this file.
 - Added `File.readStreamingVec` and `File.writeStreamingVec`, plus `File.writeAll` and
   `File.writeStreamingAll`, which loop over short writes.
 
+- Added `zio.ambient_io`, a `std.Io` that needs no `Runtime`: it suspends when called from
+  a task and blocks the thread otherwise.
+
 - Added `File.seekTo`, `File.seekBy` and `File.getPos` for the position used by the
   streaming reads and writes, and `File.isTty`.
 
@@ -66,6 +69,10 @@ All notable changes to this project will be documented in this file.
   8 connections ran at about half the throughput on a 48-thread machine) and woke more
   executors than needed otherwise.
 
+- `zio.debug_io` suspends the calling task only for logging and printing; everything else
+  blocks the calling thread, and it no longer opens sockets, runs anything concurrently or
+  takes timeouts.
+
 - In the low-level `ev` API, a completion with a null `callback` is no longer delivered
   through `Loop.nextDispatched()`; only `do_not_call_callbacks` does that. Removed
   `Loop.takeLastDispatched()`.
@@ -76,6 +83,9 @@ All notable changes to this project will be documented in this file.
   concurrent `Group.cancel` had already taken it from the group, which then canceled and
   released the freed task. The task is now freed by whichever of the two drops the last
   reference.
+
+- With `zio.debug_io`, a program could hang when a task exited while another one was
+  printing its first stack trace (#993).
 
 - `Stream.Writer.sendFile` ignored the timeout set with `Stream.Writer.setTimeout` (#973).
 
