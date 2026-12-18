@@ -3558,7 +3558,10 @@ test "io: ambient_io fails what needs a runtime" {
     try std.testing.expectError(error.ConcurrencyUnavailable, batch.awaitConcurrent(ambient_io, .none));
 }
 
-test "io: ambient_io netLookup resolves numeric IPv4" {
+test "io: ambient_io netLookup resolves numeric IPv4 in a task" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
     const host: Io.net.HostName = try .init("127.0.0.1");
     var buf: [32]Io.net.HostName.LookupResult = undefined;
     var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
