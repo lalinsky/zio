@@ -240,6 +240,13 @@ pub const LoopState = struct {
     /// as a whole after every poll. See `requestWake`.
     wake_requested: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
 
+    /// `finishExternal` calls in progress. Such a call hands its completion
+    /// back before it wakes the loop, so the loop can drain it, `run` can
+    /// return and the owner can call `deinit` while the call still has the
+    /// wake to do. Pool workers are joined by `ThreadPool.stop`, but OS
+    /// callback threads are not, so `deinit` waits for this to reach zero.
+    external_finishers: std.atomic.Value(u32) = .init(0),
+
     /// Cached "now" per wall clock, indexed by `clockIndex`. `awake` is
     /// refreshed eagerly at the start of each scan (`updateNow`); `boot`/`real` are
     /// refreshed lazily on first use within a scan and cached for the rest of
@@ -613,6 +620,9 @@ pub const Loop = struct {
         while (c) |completion| : (c = completion.next) {
             disarmAsync(completion.cast(Async));
         }
+        // A thread that has handed back an external completion may not have
+        // woken the loop yet; the wake uses the backend.
+        while (self.state.external_finishers.load(.acquire) != 0) os.thread.yield();
         self.backend.deinit();
         _ = self.loop_group.loops.fetchSub(1, .monotonic);
     }
@@ -1280,10 +1290,15 @@ pub const Loop = struct {
 
     /// Hands back an operation finished on another thread, with its result
     /// already set. Thread-safe. The operation may be freed as soon as it is
-    /// pushed, so nothing here touches it afterwards.
+    /// pushed, so nothing here touches it afterwards. `deinit` waits for calls
+    /// in progress, so a thread the program cannot join (an OS callback) may
+    /// use this.
     pub fn finishExternal(self: *Loop, completion: *Completion) void {
+        // Counted before the push, so a `deinit` that follows the drain sees it.
+        _ = self.state.external_finishers.fetchAdd(1, .monotonic);
         self.state.work_completions.push(completion);
         self.wake();
+        _ = self.state.external_finishers.fetchSub(1, .release);
     }
 
     /// Standard completion callback for user-submitted Work
