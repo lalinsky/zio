@@ -18,6 +18,8 @@ const DelegatedWork = @import("completion.zig").DelegatedWork;
 const FileRead = @import("completion.zig").FileRead;
 const NetSend = @import("completion.zig").NetSend;
 const NetSendFile = @import("completion.zig").NetSendFile;
+const NetLookup = @import("completion.zig").NetLookup;
+const dns = @import("dns/root.zig");
 const ReadBuf = @import("buf.zig").ReadBuf;
 const WriteBuf = @import("buf.zig").WriteBuf;
 const os = @import("../os/root.zig");
@@ -228,14 +230,22 @@ pub const LoopState = struct {
     running: bool = false,
     stopped: bool = false,
 
-    /// Thread-pool jobs this loop submitted whose completions it has not yet
-    /// drained from `work_completions`. Owner thread only.
+    /// Operations finished on other threads (thread-pool jobs, OS completion
+    /// callbacks) whose completions this loop has not yet drained from
+    /// `work_completions`. Owner thread only. See `Loop.beginExternal`.
     pool_inflight: usize = 0,
 
     /// Wake requests (`wake_loop`, `wake_async`, `wake_cancel`) plus the
     /// `sleeping` bit the loop sets before a blocking backend poll. Cleared
     /// as a whole after every poll. See `requestWake`.
     wake_requested: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    /// Operations started with `beginExternal` whose `finishExternal` has not
+    /// returned. The finishing thread is one the program cannot join (an OS
+    /// callback), and it touches the loop until its wake is done, which can be
+    /// after the loop drained the completion, or after the loop was stopped
+    /// with the operation still running. `deinit` waits for this to reach zero.
+    external_pending: std.atomic.Value(u32) = .init(0),
 
     /// Cached "now" per wall clock, indexed by `clockIndex`. `awake` is
     /// refreshed eagerly at the start of each scan (`updateNow`); `boot`/`real` are
@@ -610,6 +620,9 @@ pub const Loop = struct {
         while (c) |completion| : (c = completion.next) {
             disarmAsync(completion.cast(Async));
         }
+        // An external operation still running, or handed back but not yet
+        // done waking the loop, will use the loop and its backend.
+        while (self.state.external_pending.load(.acquire) != 0) os.thread.yield();
         self.backend.deinit();
         _ = self.loop_group.loops.fetchSub(1, .monotonic);
     }
@@ -855,6 +868,7 @@ pub const Loop = struct {
                     if (token.isCanceling()) self.state.addResend(work, completion);
                 }
             },
+            .net_lookup => dns.cancel(self, completion.cast(NetLookup)),
             .net_send_file => {
                 const op = completion.cast(NetSendFile);
                 switch (comptime Backend.capability(.net_send_file)) {
@@ -985,7 +999,10 @@ pub const Loop = struct {
         }
     }
 
-    fn addInternal(self: *Loop, completion: *Completion) void {
+    /// `add` without the recursion guard, for operations the loop drives
+    /// itself that submit child completions from inside their own `add`
+    /// (`NetLookup`, the `NetSendFile` fallback). Loop thread only.
+    pub fn addInternal(self: *Loop, completion: *Completion) void {
         completion.setLoop(self);
         const old = completion.enterRunning();
         if (old.phase == .dead) {
@@ -1056,6 +1073,10 @@ pub const Loop = struct {
                     work.c.setError(error.NoThreadPool);
                     self.state.markCompleted(&work.c);
                 }
+                return;
+            },
+            .net_lookup => {
+                dns.start(self, completion.cast(NetLookup));
                 return;
             },
             .net_send_file => {
@@ -1258,6 +1279,34 @@ pub const Loop = struct {
     /// loop's own thread, which is not sleeping, so no backend wake is needed.
     fn retryAsyncHandles(self: *Loop) void {
         _ = self.state.requestWake(LoopState.wake_async);
+    }
+
+    /// Counts an operation that a thread outside the loop's control will
+    /// finish, e.g. an OS completion routine, so the loop keeps running until
+    /// it is handed back with `finishExternal`, and `deinit` waits for it.
+    /// Loop thread only. Thread-pool work does not use this: `ThreadPool.stop`
+    /// joins the workers instead.
+    pub fn beginExternal(self: *Loop) void {
+        self.state.pool_inflight += 1;
+        _ = self.state.external_pending.fetchAdd(1, .monotonic);
+    }
+
+    /// Hands back an operation finished on another thread, with its result
+    /// already set. Thread-safe. The operation may be freed as soon as it is
+    /// pushed, so nothing here touches it afterwards. Pairs with
+    /// `beginExternal`.
+    /// Undoes `beginExternal` for an operation that finished on the loop
+    /// thread after all, without the outside thread. Loop thread only.
+    pub fn abortExternal(self: *Loop) void {
+        self.state.pool_inflight -= 1;
+        _ = self.state.external_pending.fetchSub(1, .release);
+    }
+
+    pub fn finishExternal(self: *Loop, completion: *Completion) void {
+        self.state.work_completions.push(completion);
+        self.wake();
+        // Last touch of the loop.
+        _ = self.state.external_pending.fetchSub(1, .release);
     }
 
     /// Standard completion callback for user-submitted Work

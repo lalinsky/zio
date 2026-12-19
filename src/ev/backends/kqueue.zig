@@ -109,6 +109,7 @@ pub fn capability(comptime op: Op) Support {
         .timer,
         .async,
         .work,
+        .net_lookup,
         .net_open,
         .net_bind,
         .net_listen,
@@ -616,7 +617,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
     _ = self.shared.inflight_io.fetchAdd(1, .monotonic);
 
     switch (op) {
-        .group, .timer, .async, .work => unreachable, // Managed by the loop
+        .group, .timer, .async, .work, .net_lookup => unreachable, // Managed by the loop
 
         // Synchronous operations - complete immediately
         .net_open => {
@@ -1175,7 +1176,15 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             return .completed;
         },
         .mach_port => {
-            comp.setResult(.mach_port, {});
+            // A failed registration comes back as an EV_ERROR event, with no
+            // message on the port: reporting it ready would send the owner
+            // into a receive that blocks the loop.
+            if (event.flags & EV_ERROR != 0) {
+                log.err("kqueue: EVFILT_MACHPORT registration failed (port={}): errno {}", .{ event.ident, event.data });
+                comp.setError(error.Unexpected);
+            } else {
+                comp.setResult(.mach_port, {});
+            }
             return .completed;
         },
         .process_wait => {

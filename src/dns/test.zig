@@ -287,3 +287,30 @@ test "HostName: lookup google.com" {
         try std.testing.expect(has_ipv6);
     }
 }
+
+test "HostName: lookup through the system resolver" {
+    const rt = try Runtime.init(std.testing.allocator, .{ .dns = .{ .custom_resolver = false } });
+    defer rt.deinit();
+
+    const host = try HostName.init("localhost");
+    var storage: [32]HostName.LookupResult = undefined;
+    var cname_buf: [HostName.max_len]u8 = undefined;
+    const count = try host.lookup(&storage, .{ .port = 80, .family = .ipv4, .canonical_name_buffer = &cname_buf });
+
+    try std.testing.expect(count >= 2);
+    try std.testing.expect(storage[0] == .canonical_name);
+    for (storage[1..count]) |entry| {
+        try std.testing.expectEqual(IpAddress.Family.ipv4, entry.address.getFamily());
+        try std.testing.expectEqual(80, entry.address.getPort());
+    }
+}
+
+test "HostName: lookup without a runtime" {
+    const host = try HostName.init("127.0.0.1");
+    var storage: [4]HostName.LookupResult = undefined;
+    const count = try host.lookup(&storage, .{ .port = 8080 });
+
+    try std.testing.expectEqual(1, count);
+    try std.testing.expectEqual(8080, storage[0].address.getPort());
+    try std.testing.expectEqual(IpAddress.Family.ipv4, storage[0].address.getFamily());
+}

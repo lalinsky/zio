@@ -48,6 +48,7 @@ pub const NetPoll = completion.NetPoll;
 pub const NetClose = completion.NetClose;
 pub const NetShutdown = completion.NetShutdown;
 pub const NetSendFile = completion.NetSendFile;
+pub const NetLookup = completion.NetLookup;
 pub const FileOpen = completion.FileOpen;
 pub const FileCreate = completion.FileCreate;
 pub const FileClose = completion.FileClose;

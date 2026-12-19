@@ -1851,6 +1851,7 @@ fn errnoToGetAddrInfoError(err: anytype) GetAddrInfoError {
                 .EINVAL => error.InvalidFlags,
                 .ESOCKTNOSUPPORT => error.SocketTypeNotSupported,
                 .NO_DATA => error.UnknownHostName,
+                .HOST_NOT_FOUND => error.UnknownHostName,
                 .NO_RECOVERY => error.NameServerFailure,
                 .NOTINITIALISED => error.SystemResources,
                 .TRY_AGAIN => error.TemporaryNameServerFailure,
