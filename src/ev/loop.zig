@@ -1045,6 +1045,9 @@ pub const Loop = struct {
                 const work = completion.cast(Work);
                 work.completion_fn = loopWorkComplete;
                 work.completion_context = @ptrCast(self);
+                // A reused work item still carries `.completed` or `.canceled`
+                // from its previous run; the pool only runs `.pending` work.
+                work.state.store(.pending, .release);
                 if (self.thread_pool) |thread_pool| {
                     self.state.pool_inflight += 1;
                     thread_pool.submit(work);

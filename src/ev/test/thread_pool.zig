@@ -572,3 +572,89 @@ test "ev.ThreadPool: loop deinit releases canceled work still on the resend list
     loop_alive = false;
     try std.testing.expectEqual(1, blocker.released);
 }
+
+test "ev.ThreadPool: work can be added again after it ran" {
+    var thread_pool: ev.ThreadPool = undefined;
+    try thread_pool.init(.{ .min_threads = 1, .max_threads = 1 });
+    defer thread_pool.deinit();
+
+    var loop: ev.Loop = undefined;
+    try loop.init(.{ .thread_pool = &thread_pool });
+    defer loop.deinit();
+    defer thread_pool.stop();
+
+    const Counter = struct {
+        called: usize = 0,
+        pub fn main(work: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(work.userdata));
+            self.called += 1;
+        }
+    };
+
+    var counter: Counter = .{};
+    var work = ev.Work.init(&Counter.main, @ptrCast(&counter));
+
+    for (1..3) |round| {
+        loop.add(&work.c);
+        try loop.run();
+        try std.testing.expectEqual(.dead, work.c.loadState().phase);
+        try work.getResult();
+        try std.testing.expectEqual(round, counter.called);
+    }
+}
+
+test "ev.ThreadPool: work canceled while queued runs when added again" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+
+    var thread_pool: ev.ThreadPool = undefined;
+    try thread_pool.init(.{ .min_threads = 1, .max_threads = 1 });
+    defer thread_pool.deinit();
+
+    var loop: ev.Loop = undefined;
+    try loop.init(.{ .thread_pool = &thread_pool });
+    defer loop.deinit();
+    defer thread_pool.stop();
+
+    // Occupies the pool's single worker so the next job stays queued.
+    const Blocker = struct {
+        started: ResetEvent,
+        gate: ResetEvent,
+        pub fn main(work: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(work.userdata));
+            self.started.set();
+            self.gate.wait();
+        }
+    };
+
+    const Counter = struct {
+        called: usize = 0,
+        pub fn main(work: *ev.Work) void {
+            const self: *@This() = @ptrCast(@alignCast(work.userdata));
+            self.called += 1;
+        }
+    };
+
+    var blocker: Blocker = .{ .started = .init(), .gate = .init() };
+    defer blocker.started.deinit();
+    defer blocker.gate.deinit();
+    var blocker_work = ev.Work.init(&Blocker.main, @ptrCast(&blocker));
+
+    var counter: Counter = .{};
+    var work = ev.Work.init(&Counter.main, @ptrCast(&counter));
+
+    loop.add(&blocker_work.c);
+    blocker.started.wait();
+    loop.add(&work.c);
+    loop.cancel(&work.c);
+    blocker.gate.set();
+    try loop.run();
+
+    try std.testing.expectError(error.Canceled, work.getResult());
+    try std.testing.expectEqual(0, counter.called);
+
+    // The previous run's cancellation must not stop this one from running.
+    loop.add(&work.c);
+    try loop.run();
+    try work.getResult();
+    try std.testing.expectEqual(1, counter.called);
+}
