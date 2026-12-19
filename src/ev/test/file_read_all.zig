@@ -225,3 +225,25 @@ test "FileReadAll: without a loop" {
     defer std.testing.allocator.free(result.data);
     try std.testing.expectEqualStrings("no loop here", result.data);
 }
+
+test "FileReadAll: takes the native route where the backend has one" {
+    var f: LoopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const file = try TestFile.create("test-read-all-route.txt", "route");
+    defer file.deinit();
+
+    var op = ev.FileReadAll.init(.{ .dir = os.fs.cwd(), .path = file.path, .allocator = std.testing.allocator });
+    try f.readAll(&op);
+    const result = try op.getResult();
+    defer std.testing.allocator.free(result.data);
+    try std.testing.expectEqualStrings("route", result.data);
+
+    const native = switch (comptime ev.Backend.capability(.file_open)) {
+        .yes => true,
+        .no => false,
+        .maybe => f.loop.backend.selectedEngine() == .io_uring,
+    };
+    try std.testing.expectEqualStrings(if (native) "native" else "thread_pool", @tagName(op.internal.route));
+}

@@ -4,10 +4,15 @@
 //! Whole-file operations driven by the loop.
 //!
 //! `FileReadAll` opens a file, reads it to the end and closes it as one
-//! operation. It never reaches the I/O backend: a single thread-pool job does
-//! the whole sequence, so a backend without native file I/O pays one round
-//! trip instead of one per step. Without a loop (`executeBlocking`) the same
-//! sequence runs on the calling thread.
+//! operation. It never reaches the I/O backend directly. The loop picks a
+//! route when the operation starts:
+//!
+//!   - `native`: open, stat, reads and close as child completions, on a
+//!     backend that does all four itself (io_uring). No thread is held.
+//!   - `thread_pool`: the whole sequence as one thread-pool job, so a backend
+//!     without native file I/O pays one round trip instead of one per step.
+//!
+//! Without a loop (`executeBlocking`) the sequence runs on the calling thread.
 
 const std = @import("std");
 const completion_mod = @import("completion.zig");
@@ -15,6 +20,11 @@ const Completion = completion_mod.Completion;
 const Cancelable = completion_mod.Cancelable;
 const Work = completion_mod.Work;
 const DelegatedWork = completion_mod.DelegatedWork;
+const FileOpen = completion_mod.FileOpen;
+const FileStat = completion_mod.FileStat;
+const FileReadStreaming = completion_mod.FileReadStreaming;
+const FileClose = completion_mod.FileClose;
+const Backend = @import("backend.zig").Backend;
 const Loop = @import("loop.zig").Loop;
 const fs = @import("../os/fs.zig");
 const os = @import("../os/root.zig");
@@ -26,13 +36,13 @@ const ReadBuf = @import("buf.zig").ReadBuf;
 /// allocator. On error nothing stays allocated. To read into a buffer the
 /// caller already has, pass a `std.heap.FixedBufferAllocator` over it.
 ///
-/// With a loop, the allocator is called from a thread-pool thread while the
-/// operation runs, so it must not be one that only the submitting thread may
-/// use.
+/// With a loop, the allocator is called from the loop's thread or from a
+/// thread-pool thread while the operation runs, so it must not be one that
+/// only the submitting thread may use.
 pub const FileReadAll = struct {
     c: Completion,
     result_private_do_not_touch: Result = undefined,
-    linked_work: DelegatedWork = .{},
+    internal: Internal = .{},
 
     dir: fs.fd_t,
     path: []const u8,
@@ -73,14 +83,69 @@ pub const FileReadAll = struct {
     }
 };
 
+const Route = enum { native, thread_pool };
+
+/// Whether the backend may do every step itself. `.maybe` is decided per
+/// loop when the operation starts.
+const native_support = blk: {
+    const ops = [_]completion_mod.Op{ .file_open, .file_stat, .file_read_streaming, .file_close };
+    var support: completion_mod.Support = .yes;
+    for (ops) |op| switch (Backend.capability(op)) {
+        .no => break :blk completion_mod.Support.no,
+        .maybe => support = .maybe,
+        .yes => {},
+    };
+    break :blk support;
+};
+
+const Internal = struct {
+    route: Route = .thread_pool,
+    linked_work: DelegatedWork = .{},
+    native: if (native_support == .no) void else Native = if (native_support == .no) {} else .{},
+};
+
+/// The state of the native route, between its child completions.
+const Native = struct {
+    /// One child runs at a time.
+    child: union {
+        open: FileOpen,
+        stat: FileStat,
+        read: FileReadStreaming,
+        close: FileClose,
+    } = undefined,
+    /// The running child a cancel goes to. Null while closing, which always
+    /// runs to the end.
+    cancelable: ?*Completion = null,
+    canceled: bool = false,
+    fd: fs.fd_t = undefined,
+    stat: fs.FileStatInfo = undefined,
+    buffer: Buffer = undefined,
+    /// What to report once the file is closed.
+    outcome: FileReadAll.Error!void = {},
+};
+
+fn useNative(loop: *Loop) bool {
+    return switch (native_support) {
+        .yes => true,
+        .no => false,
+        // Only the Linux backend that picks io_uring or epoll at run time.
+        .maybe => loop.backend.selectedEngine() == .io_uring,
+    };
+}
+
 /// Starts the operation. Called by `Loop.add` on the loop's thread.
 pub fn start(loop: *Loop, op: *FileReadAll) void {
+    if (useNative(loop)) {
+        op.internal.route = .native;
+        return nativeStart(loop, op);
+    }
+    op.internal.route = .thread_pool;
     const thread_pool = loop.thread_pool orelse {
         op.c.setError(error.Unexpected);
         loop.state.markCompleted(&op.c);
         return;
     };
-    const lw = &op.linked_work;
+    const lw = &op.internal.linked_work;
     lw.linked_context = .{ .loop = loop, .linked = &op.c };
     lw.work = Work.init(work, null);
     lw.work.completion_fn = Loop.loopLinkedWorkComplete;
@@ -94,10 +159,19 @@ pub fn start(loop: *Loop, op: *FileReadAll) void {
 }
 
 /// Cancels a running operation. Called by the loop's cancel pass on its
-/// thread. A job still queued is dropped; a running one stops at its next
-/// interruptible syscall, then closes the file and frees what it read.
+/// thread. The file is still closed and what was read freed; the operation
+/// completes as canceled unless it finished first.
 pub fn cancel(loop: *Loop, op: *FileReadAll) void {
-    loop.cancelLinkedWork(&op.c, &op.linked_work);
+    switch (op.internal.route) {
+        // A job still queued is dropped; a running one stops at its next
+        // interruptible syscall.
+        .thread_pool => loop.cancelLinkedWork(&op.c, &op.internal.linked_work),
+        .native => if (native_support != .no) {
+            const native = &op.internal.native;
+            native.canceled = true;
+            if (native.cancelable) |child| loop.cancel(child);
+        },
+    }
 }
 
 /// Runs the operation on the calling thread, without a loop.
@@ -118,54 +192,185 @@ fn run(op: *FileReadAll) void {
     }
 }
 
-/// The smallest step the buffer grows by when the size is unknown or wrong.
-const min_grow = 4096;
-
 fn readAll(op: *FileReadAll) FileReadAll.Error!FileReadAll.Result {
-    const allocator = op.allocator;
-    const limit = op.limit.toInt() orelse std.math.maxInt(usize);
-
     const fd = try fs.openat(op.dir, op.path, .{});
     defer fs.close(fd) catch {};
-    const info = fs.fstat(fd) catch |err| return switch (err) {
+    const info = fs.fstat(fd) catch |err| return statError(err);
+
+    var buffer: Buffer = try .init(op, info);
+    errdefer buffer.deinit();
+    while (true) {
+        const n = try fs.readv(fd, ReadBuf.fromSlice(buffer.next(), &buffer.iov_storage).iovecs);
+        if (try buffer.advance(n)) break;
+    }
+    return .{ .data = try buffer.finish(), .stat = info };
+}
+
+fn statError(err: fs.FileStatError) FileReadAll.Error {
+    return switch (err) {
         // Cannot happen for a file just opened.
         error.InvalidFileDescriptor => error.Unexpected,
         else => |e| e,
     };
-    if (info.kind == .directory) return error.IsDir;
+}
 
-    // Trust the size of a regular file for the first allocation. Others,
-    // and files in /proc and /sys, report 0 and grow as they are read.
-    const size_hint: usize = if (info.kind == .file) std.math.cast(usize, info.size) orelse limit else 0;
+// -- Native route --------------------------------------------------------------
 
-    var list: std.ArrayList(u8) = .empty;
-    errdefer list.deinit(allocator);
-    try list.ensureTotalCapacityPrecise(allocator, @min(size_hint, limit));
+fn nativeStart(loop: *Loop, op: *FileReadAll) void {
+    if (native_support == .no) unreachable;
+    const native = &op.internal.native;
+    native.* = .{};
+    native.child = .{ .open = .init(op.dir, op.path, .{}) };
+    addChild(loop, op, &native.child.open.c, onOpened);
+}
 
-    while (true) {
-        if (list.items.len == list.capacity) {
-            // Full: read one byte aside to tell the end of the file from a
-            // file that grew or did not report its size, so an exact-size
-            // buffer never has to grow.
-            var probe: [1]u8 = undefined;
-            if (try readSome(fd, &probe) == 0) break;
-            if (list.items.len >= limit) return error.StreamTooLong;
-            const grow = @max(list.capacity, min_grow);
-            try list.ensureTotalCapacityPrecise(allocator, list.capacity +| @min(grow, limit - list.items.len));
-            list.appendAssumeCapacity(probe[0]);
-            continue;
-        }
-        const n = try readSome(fd, list.unusedCapacitySlice());
-        if (n == 0) break;
-        list.items.len += n;
+fn addChild(loop: *Loop, op: *FileReadAll, child: *Completion, callback: *const fn (*Loop, *Completion) void) void {
+    child.userdata = op;
+    child.callback = callback;
+    op.internal.native.cancelable = child;
+    loop.addInternal(child);
+}
+
+fn parentOf(child: *Completion) *FileReadAll {
+    return @ptrCast(@alignCast(child.userdata.?));
+}
+
+fn onOpened(loop: *Loop, child: *Completion) void {
+    const op = parentOf(child);
+    const native = &op.internal.native;
+    native.cancelable = null;
+    const opened = native.child.open.getResult() catch |err| return nativeFinish(loop, op, err);
+    native.fd = opened.fd;
+    if (native.canceled) return closeWith(loop, op, error.Canceled);
+    native.child = .{ .stat = .init(native.fd, null, .{}) };
+    addChild(loop, op, &native.child.stat.c, onStat);
+}
+
+fn onStat(loop: *Loop, child: *Completion) void {
+    const op = parentOf(child);
+    const native = &op.internal.native;
+    native.cancelable = null;
+    native.stat = native.child.stat.getResult() catch |err| return closeWith(loop, op, statError(err));
+    if (native.canceled) return closeWith(loop, op, error.Canceled);
+    native.buffer = Buffer.init(op, native.stat) catch |err| return closeWith(loop, op, err);
+    readNext(loop, op);
+}
+
+fn readNext(loop: *Loop, op: *FileReadAll) void {
+    const native = &op.internal.native;
+    native.child = .{ .read = .init(native.fd, .fromSlice(native.buffer.next(), &native.buffer.iov_storage)) };
+    addChild(loop, op, &native.child.read.c, onRead);
+}
+
+fn onRead(loop: *Loop, child: *Completion) void {
+    const op = parentOf(child);
+    const native = &op.internal.native;
+    native.cancelable = null;
+    const n = native.child.read.getResult() catch |err| return failRead(loop, op, err);
+    const done = native.buffer.advance(n) catch |err| return failRead(loop, op, err);
+    if (!done) {
+        if (native.canceled) return failRead(loop, op, error.Canceled);
+        return readNext(loop, op);
+    }
+    const data = native.buffer.finish() catch |err| return failRead(loop, op, err);
+    op.result_private_do_not_touch = .{ .data = data, .stat = native.stat };
+    closeWith(loop, op, {});
+}
+
+fn failRead(loop: *Loop, op: *FileReadAll, err: FileReadAll.Error) void {
+    op.internal.native.buffer.deinit();
+    closeWith(loop, op, err);
+}
+
+/// Closes the file, then completes with `outcome`. With a result, it is
+/// already stored in the operation.
+fn closeWith(loop: *Loop, op: *FileReadAll, outcome: FileReadAll.Error!void) void {
+    const native = &op.internal.native;
+    native.outcome = outcome;
+    native.child = .{ .close = .init(native.fd) };
+    addChild(loop, op, &native.child.close.c, onClosed);
+    // A close is never canceled: the descriptor would leak.
+    native.cancelable = null;
+}
+
+fn onClosed(loop: *Loop, child: *Completion) void {
+    const op = parentOf(child);
+    // As on the thread-pool route, a failed close does not fail the read.
+    nativeFinish(loop, op, op.internal.native.outcome);
+}
+
+fn nativeFinish(loop: *Loop, op: *FileReadAll, outcome: FileReadAll.Error!void) void {
+    if (outcome) |_| {
+        op.c.setResult(.file_read_all, op.result_private_do_not_touch);
+    } else |err| {
+        op.c.setError(err);
+    }
+    loop.state.markCompleted(&op.c);
+}
+
+// -- Buffer --------------------------------------------------------------------
+
+/// The smallest step the buffer grows by when the size is unknown or wrong.
+const min_grow = 4096;
+
+/// The read-to-the-end loop shared by both routes: where the next read goes,
+/// and what its count means.
+const Buffer = struct {
+    allocator: std.mem.Allocator,
+    list: std.ArrayList(u8) = .empty,
+    limit: usize,
+    /// Read aside when the list is full, to tell the end of the file from a
+    /// file that grew or did not report its size, so an exact-size buffer
+    /// never has to grow.
+    probe: [1]u8 = undefined,
+    iov_storage: [1]os.iovec = undefined,
+
+    fn init(op: *const FileReadAll, info: fs.FileStatInfo) FileReadAll.Error!Buffer {
+        if (info.kind == .directory) return error.IsDir;
+        var self: Buffer = .{
+            .allocator = op.allocator,
+            .limit = op.limit.toInt() orelse std.math.maxInt(usize),
+        };
+        // Trust the size of a regular file for the first allocation. Others,
+        // and files in /proc and /sys, report 0 and grow as they are read.
+        const size_hint: usize = if (info.kind == .file) std.math.cast(usize, info.size) orelse self.limit else 0;
+        try self.list.ensureTotalCapacityPrecise(self.allocator, @min(size_hint, self.limit));
+        return self;
     }
 
-    // An empty list has no allocation, and its slice an undefined pointer.
-    if (list.capacity == 0) return .{ .data = &.{}, .stat = info };
-    return .{ .data = try list.toOwnedSlice(allocator), .stat = info };
-}
+    fn deinit(self: *Buffer) void {
+        self.list.deinit(self.allocator);
+    }
 
-fn readSome(fd: fs.fd_t, buffer: []u8) fs.FileReadError!usize {
-    var iov: [1]os.iovec = undefined;
-    return fs.readv(fd, ReadBuf.fromSlice(buffer[0..@min(buffer.len, fs.max_rw_count)], &iov).iovecs);
-}
+    fn full(self: *const Buffer) bool {
+        return self.list.items.len == self.list.capacity;
+    }
+
+    /// Where the next read goes.
+    fn next(self: *Buffer) []u8 {
+        if (self.full()) return &self.probe;
+        const free = self.list.unusedCapacitySlice();
+        return free[0..@min(free.len, fs.max_rw_count)];
+    }
+
+    /// Takes in a read of `n` bytes into `next()`. True at the end of the file.
+    fn advance(self: *Buffer, n: usize) FileReadAll.Error!bool {
+        if (n == 0) return true;
+        if (!self.full()) {
+            self.list.items.len += n;
+            return false;
+        }
+        if (self.list.items.len >= self.limit) return error.StreamTooLong;
+        const grow = @max(self.list.capacity, min_grow);
+        try self.list.ensureTotalCapacityPrecise(self.allocator, self.list.capacity +| @min(grow, self.limit - self.list.items.len));
+        self.list.appendAssumeCapacity(self.probe[0]);
+        return false;
+    }
+
+    /// Hands over the data. On failure the list still owns it.
+    fn finish(self: *Buffer) FileReadAll.Error![]u8 {
+        // An empty list has no allocation, and its slice an undefined pointer.
+        if (self.list.capacity == 0) return &.{};
+        return self.list.toOwnedSlice(self.allocator);
+    }
+};
