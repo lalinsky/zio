@@ -83,17 +83,13 @@ const BroadcastChannelImpl = struct {
             waiter.wait(1, .allow_cancel) catch |err| {
                 self.mutex.lockUncancelable();
                 const was_in_queue = self.wait_queue.remove(&waiter.node);
+                self.mutex.unlock();
                 if (!was_in_queue) {
-                    self.mutex.unlock();
+                    // Popped by send() or close() — wait for its signal to
+                    // finish touching `waiter` before returning. No wake
+                    // transfer is needed because send()/close() already popped
+                    // and signaled every waiter queued at that time.
                     waiter.wait(1, .no_cancel);
-                    self.mutex.lockUncancelable();
-                    const next_consumer = self.wait_queue.pop();
-                    self.mutex.unlock();
-                    if (next_consumer) |node| {
-                        Waiter.fromNode(node).signal();
-                    }
-                } else {
-                    self.mutex.unlock();
                 }
                 return err;
             };
@@ -1030,4 +1026,52 @@ test "BroadcastChannel: cancelling parked consumers does not re-queue a live wai
         try group.spawn(TestFn.producer, .{ &channel, 16 });
         group.cancel();
     }
+}
+
+test "BroadcastChannel: canceled receive does not spuriously wake select waiter" {
+    const Event = @import("Event.zig");
+
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer runtime.deinit();
+
+    var buffer: [4]u32 = undefined;
+    var channel = BroadcastChannel(u32).init(&buffer);
+    var consumer1 = channel.subscribe();
+    var done: Event = .init;
+
+    const TestFn = struct {
+        fn receiver(ch: *BroadcastChannel(u32), c: *BroadcastChannel(u32).Consumer, d: *Event) !u32 {
+            defer d.set();
+            return ch.receive(c);
+        }
+    };
+
+    var task1 = try runtime.spawn(TestFn.receiver, .{ &channel, &consumer1, &done });
+    defer task1.cancel();
+
+    // Wait until task1 is parked on channel.wait_queue.
+    while (true) {
+        channel.impl.mutex.lockUncancelable();
+        const parked = !channel.impl.wait_queue.isEmpty();
+        channel.impl.mutex.unlock();
+        if (parked) break;
+        try yield();
+    }
+
+    // Send pops task1 from wait_queue and schedules it; requestCancel marks it
+    // canceled before it resumes on the single executor.
+    try channel.send(42);
+    task1.requestCancel();
+
+    // Subscribe consumer2 after the send (unread == 0) and park in select
+    // before task1 runs its cancellation cleanup.
+    var consumer2 = channel.subscribe();
+    var recv2 = channel.asyncReceive(&consumer2);
+    const result = try select(.{ .bc = &recv2, .done = &done });
+    switch (result) {
+        .bc => return error.TestUnexpectedResult,
+        .done => {},
+    }
+
+    try std.testing.expectError(error.Canceled, task1.join());
 }
