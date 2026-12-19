@@ -624,6 +624,9 @@ pub const CompletionQueue = struct {
     /// finish. A cancel that lost the race leaves a real result behind, so read
     /// the operation's own `getResult` rather than assuming `error.Canceled`.
     ///
+    /// Never submitted, or rejected by `submit` with `error.Closed`: a no-op,
+    /// so a `defer cq.cancel(&op.c)` placed before the submit is safe.
+    ///
     /// NOT thread-safe, unlike `submit` and `close`: this belongs to the task
     /// that drives the queue and must never run concurrently with `wait`,
     /// `waitTimeout`, `next` or `cancelAll`. A concurrent consumer could take
