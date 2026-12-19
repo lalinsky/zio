@@ -645,10 +645,11 @@ pub const CompletionQueue = struct {
         self.mutex.unlock();
 
         if (!was_pending) {
-            // Handed out by `wait` already, or never submitted here. Either way
-            // the caller holds a finished completion; a live one would mean it
+            // Handed out by `wait` already (`.dead`), or never submitted here
+            // (`.new`). A live phase (`.running` / `.completed`) would mean it
             // belongs to some other queue or group.
-            std.debug.assert(c.loadState().phase == .dead);
+            const phase = c.loadState().phase;
+            std.debug.assert(phase == .new or phase == .dead);
             return;
         }
 
@@ -2097,4 +2098,21 @@ test "CompletionQueue: an interrupt racing a completion loses neither" {
         }
         try std.testing.expect(cq.isEmpty());
     }
+}
+
+test "CompletionQueue: cancel on never-submitted completion is a no-op" {
+    var rt = try Runtime.init(std.testing.allocator, .{ .executors = .exact(1) });
+    defer rt.deinit();
+
+    var cq = CompletionQueue.init();
+    var never_submitted = ev.Async.init();
+    cq.cancel(&never_submitted.c);
+    try std.testing.expect(cq.isEmpty());
+
+    // Also covers `defer cq.cancel(&op.c)` after a rejected submit on a closed queue.
+    cq.close();
+    var rejected = ev.Async.init();
+    try std.testing.expectError(error.Closed, cq.submit(&rejected.c));
+    cq.cancel(&rejected.c);
+    try std.testing.expect(cq.isDrained());
 }
