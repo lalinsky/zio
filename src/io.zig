@@ -3580,6 +3580,39 @@ test "io: ambient_io netLookup resolves numeric IPv4 in a task" {
     try std.testing.expect(got_address);
 }
 
+test "io: ambient_io netLookup resolves numeric IPv4 on a plain thread" {
+    const host: Io.net.HostName = try .init("127.0.0.1");
+    var buf: [32]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+    try Io.net.HostName.lookup(host, ambient_io, &queue, .{ .port = 8080 });
+
+    var got_address = false;
+    while (queue.getOneUncancelable(ambient_io)) |entry| switch (entry) {
+        .address => |addr| {
+            try std.testing.expectEqual(8080, addr.getPort());
+            got_address = true;
+        },
+        .canonical_name => {},
+    } else |err| switch (err) {
+        error.Closed => {},
+    }
+    try std.testing.expect(got_address);
+}
+
+test "io: ambient_io netLookup reports a lookup error on a plain thread" {
+    // RFC 6761 reserves .invalid, so this never resolves. Offline, the
+    // failure is a name server one rather than an unknown host.
+    const host: Io.net.HostName = try .init("zio-lookup-test.invalid");
+    var buf: [32]Io.net.HostName.LookupResult = undefined;
+    var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&buf);
+    if (Io.net.HostName.lookup(host, ambient_io, &queue, .{ .port = 80 })) |_| {
+        return error.TestUnexpectedResult;
+    } else |err| switch (err) {
+        error.UnknownHostName, error.NameServerFailure, error.NoAddressReturned => {},
+        else => return err,
+    }
+}
+
 test "io: debug_io yields and sleeps in a task without switching tasks" {
     const rt = try Runtime.init(std.testing.allocator, .{});
     defer rt.deinit();
