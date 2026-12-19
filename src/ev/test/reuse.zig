@@ -11,6 +11,27 @@ const Completion = completion.Completion;
 const Timer = completion.Timer;
 const Async = completion.Async;
 
+test "Completion: re-adding a canceled Async consumes its latched notification" {
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    var event = Async.init();
+    event.c.flags.defer_callback = true;
+    loop.add(&event.c);
+    event.notify();
+    loop.cancel(&event.c);
+    try loop.poll(.zero);
+    try std.testing.expectError(error.Canceled, event.getResult());
+
+    // The notification survives cancellation, the cancel request does not.
+    loop.add(&event.c);
+    try loop.poll(.zero);
+    try std.testing.expectEqual(.dead, event.c.loadState().phase);
+    try event.getResult();
+    try std.testing.expect(!event.pending.load(.acquire).notified);
+}
+
 test "Completion: callback adds its own completion again" {
     var loop: Loop = undefined;
     try loop.init(.{});
