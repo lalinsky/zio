@@ -98,12 +98,19 @@ pub const Group = struct {
         return (@atomicLoad(u32, self.getState(), .acquire) & canceled_bit) != 0;
     }
 
-    /// Set the fail_fast flag.
+    /// Set the fail_fast flag. If the group has already failed or been canceled, also closes the group.
     /// TODO: Implement early wake on first error/cancel when fail_fast is set.
     /// The unified counter+flags state makes this feasible - setFailed/setCanceled
     /// just need to check fail_fast and wake waiters when the bit transitions.
     pub fn setFailFast(self: *Group) void {
-        _ = @atomicRmw(u32, self.getState(), .Or, fail_fast_bit, .acq_rel);
+        const state_ptr = self.getState();
+        var state = @atomicLoad(u32, state_ptr, .acquire);
+        while (true) {
+            var new_state = state | fail_fast_bit;
+            if (state & (failed_bit | canceled_bit) != 0) new_state |= closed_bit;
+            if (new_state == state) return;
+            state = @cmpxchgWeak(u32, state_ptr, state, new_state, .acq_rel, .acquire) orelse return;
+        }
     }
 
     /// Check if the fail_fast flag is set.
@@ -767,4 +774,33 @@ test "Group: spawning while waiting" {
     try group.spawn(spawner.call, .{ &group, &counter });
     try group.wait();
     try std.testing.expectEqual(2, counter);
+}
+
+test "Group: setFailFast closes already failed or canceled group" {
+    const rt = try Runtime.init(std.testing.allocator, .{});
+    defer rt.deinit();
+
+    {
+        var group: Group = .init;
+        defer group.cancel();
+
+        group.setFailed();
+        try std.testing.expect(!group.isClosed());
+
+        group.setFailFast();
+        try std.testing.expect(group.isClosed());
+        try std.testing.expectError(error.Closed, group.spawn(testFn, .{0}));
+    }
+
+    {
+        var group: Group = .init;
+        defer group.cancel();
+
+        group.cancel();
+        try std.testing.expect(!group.isClosed());
+
+        group.setFailFast();
+        try std.testing.expect(group.isClosed());
+        try std.testing.expectError(error.Closed, group.spawn(testFn, .{0}));
+    }
 }
