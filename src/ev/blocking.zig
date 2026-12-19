@@ -37,6 +37,7 @@ const Work = @import("completion.zig").Work;
 const ProcessWait = @import("completion.zig").ProcessWait;
 const DeviceIoControl = @import("completion.zig").DeviceIoControl;
 const common = @import("backends/common.zig");
+const dns = @import("dns/root.zig");
 const os = @import("../os/root.zig");
 const time = @import("../time.zig");
 
@@ -111,6 +112,7 @@ pub fn executeBlocking(c: *Completion) void {
         .net_accept => handleNetAccept(c),
         .net_poll => handleNetPoll(c),
         .net_send_file => handleNetSendFile(c),
+        .net_lookup => dns.executeBlocking(c),
 
         // Timer operation
         .timer => handleTimer(c),

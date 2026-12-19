@@ -109,6 +109,7 @@ pub fn capability(comptime op: Op) Support {
         .timer,
         .async,
         .work,
+        .net_lookup,
         .net_open,
         .net_bind,
         .net_listen,
@@ -616,7 +617,7 @@ pub fn submit(self: *Self, state: *LoopState, comptime op: Op, c: *Completion) v
     _ = self.shared.inflight_io.fetchAdd(1, .monotonic);
 
     switch (op) {
-        .group, .timer, .async, .work => unreachable, // Managed by the loop
+        .group, .timer, .async, .work, .net_lookup => unreachable, // Managed by the loop
 
         // Synchronous operations - complete immediately
         .net_open => {
