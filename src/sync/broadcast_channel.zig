@@ -27,6 +27,7 @@ const BroadcastChannelImpl = struct {
     elem_size: usize,
     capacity: usize, // number of elements
     write_pos: usize = 0,
+    write_idx: usize = 0,
 
     mutex: Mutex = .init,
     wait_queue: SimpleQueue(WaitNode) = .empty,
@@ -37,6 +38,14 @@ const BroadcastChannelImpl = struct {
 
     fn elemPtr(self: *Self, index: usize) [*]u8 {
         return self.buffer + (index * self.elem_size);
+    }
+
+    fn readIndex(self: *const Self, unread: usize) usize {
+        std.debug.assert(unread > 0 and unread <= self.capacity);
+        return if (self.write_idx >= unread)
+            self.write_idx - unread
+        else
+            self.capacity - (unread - self.write_idx);
     }
 
     fn subscribe(self: *Self) BroadcastChannelConsumer {
@@ -65,7 +74,7 @@ const BroadcastChannelImpl = struct {
             }
 
             if (unread > 0) {
-                const src = self.elemPtr(consumer.read_pos % self.capacity);
+                const src = self.elemPtr(self.readIndex(unread));
                 @memcpy(elem_ptr[0..self.elem_size], src[0..self.elem_size]);
                 consumer.read_pos +%= 1;
                 self.mutex.unlock();
@@ -114,7 +123,7 @@ const BroadcastChannelImpl = struct {
             return error.WouldBlock;
         }
 
-        const src = self.elemPtr(consumer.read_pos % self.capacity);
+        const src = self.elemPtr(self.readIndex(unread));
         @memcpy(elem_ptr[0..self.elem_size], src[0..self.elem_size]);
         consumer.read_pos +%= 1;
     }
@@ -127,9 +136,11 @@ const BroadcastChannelImpl = struct {
             return error.Closed;
         }
 
-        const dest = self.elemPtr(self.write_pos % self.capacity);
+        const dest = self.elemPtr(self.write_idx);
         @memcpy(dest[0..self.elem_size], elem_ptr[0..self.elem_size]);
         self.write_pos +%= 1;
+        self.write_idx += 1;
+        if (self.write_idx == self.capacity) self.write_idx = 0;
 
         var waiters = self.wait_queue.popAll();
         self.mutex.unlock();
@@ -193,7 +204,7 @@ const AsyncReceiveImpl = struct {
                 self.consumer.read_pos = self.channel.write_pos -% self.channel.capacity;
                 ctx.result = error.Lagged;
             } else if (unread > 0) {
-                const src = self.channel.elemPtr(self.consumer.read_pos % self.channel.capacity);
+                const src = self.channel.elemPtr(self.channel.readIndex(unread));
                 @memcpy(ctx.result_ptr[0..self.channel.elem_size], src[0..self.channel.elem_size]);
                 self.consumer.read_pos +%= 1;
                 ctx.result = {};
@@ -238,7 +249,7 @@ const AsyncReceiveImpl = struct {
 
         // Message available
         if (unread > 0) {
-            const src = self.channel.elemPtr(self.consumer.read_pos % self.channel.capacity);
+            const src = self.channel.elemPtr(self.channel.readIndex(unread));
             @memcpy(ctx.result_ptr[0..self.channel.elem_size], src[0..self.channel.elem_size]);
             self.consumer.read_pos +%= 1;
             self.channel.mutex.unlock();
@@ -1074,4 +1085,48 @@ test "BroadcastChannel: canceled receive does not spuriously wake select waiter"
     }
 
     try std.testing.expectError(error.Canceled, task1.join());
+}
+
+test "BroadcastChannel: non-power-of-two capacity wraparound does not collide slots" {
+    const runtime = try Runtime.init(std.testing.allocator, .{});
+    defer runtime.deinit();
+
+    var buffer: [3]u32 = undefined;
+    var channel = BroadcastChannel(u32).init(&buffer);
+
+    var consumer_try = channel.subscribe();
+    var consumer_recv = channel.subscribe();
+    var consumer_async = channel.subscribe();
+
+    const start_pos = std.math.maxInt(usize) - 1;
+    channel.impl.mutex.lockUncancelable();
+    channel.impl.write_pos = start_pos;
+    consumer_try.read_pos = start_pos;
+    consumer_recv.read_pos = start_pos;
+    consumer_async.read_pos = start_pos;
+    channel.impl.mutex.unlock();
+
+    // Send 3 items across the usize wraparound boundary (positions max-1, max, 0)
+    // without draining at 0. With modulo indexing, maxInt(usize) % 3 == 0 == 0 % 3,
+    // which would overwrite item 20 in slot 0 without triggering error.Lagged.
+    try channel.send(10);
+    try channel.send(20);
+    try channel.send(30);
+
+    try std.testing.expectEqual(10, try channel.tryReceive(&consumer_try));
+    try std.testing.expectEqual(20, try channel.tryReceive(&consumer_try));
+    try std.testing.expectEqual(30, try channel.tryReceive(&consumer_try));
+    try std.testing.expectError(error.WouldBlock, channel.tryReceive(&consumer_try));
+
+    try std.testing.expectEqual(10, try channel.receive(&consumer_recv));
+    try std.testing.expectEqual(20, try channel.receive(&consumer_recv));
+    try std.testing.expectEqual(30, try channel.receive(&consumer_recv));
+
+    for ([_]u32{ 10, 20, 30 }) |expected| {
+        var recv = channel.asyncReceive(&consumer_async);
+        const result = try select(.{ .recv = &recv });
+        switch (result) {
+            .recv => |val| try std.testing.expectEqual(expected, try val),
+        }
+    }
 }
