@@ -83,11 +83,11 @@ pub const FileReadAll = struct {
     }
 };
 
-const Route = enum { native, thread_pool };
+pub const Route = enum { native, thread_pool };
 
 /// Whether the backend may do every step itself. `.maybe` is decided per
 /// loop when the operation starts.
-const native_support = blk: {
+pub const native_support = blk: {
     const ops = [_]completion_mod.Op{ .file_open, .file_stat, .file_read_streaming, .file_close };
     var support: completion_mod.Support = .yes;
     for (ops) |op| switch (Backend.capability(op)) {
@@ -221,13 +221,16 @@ fn nativeStart(loop: *Loop, op: *FileReadAll) void {
     const native = &op.internal.native;
     native.* = .{};
     native.child = .{ .open = .init(op.dir, op.path, .{}) };
-    addChild(loop, op, &native.child.open.c, onOpened);
+    addChild(loop, op, &native.child.open.c, onOpened, true);
 }
 
-fn addChild(loop: *Loop, op: *FileReadAll, child: *Completion, callback: *const fn (*Loop, *Completion) void) void {
+/// Starts the next child. `cancelable` says whether a cancel may reach it.
+/// Nothing touches the operation after `addInternal`: a child that finishes
+/// inside it can complete the operation, and its owner may then free it.
+fn addChild(loop: *Loop, op: *FileReadAll, child: *Completion, callback: *const fn (*Loop, *Completion) void, cancelable: bool) void {
     child.userdata = op;
     child.callback = callback;
-    op.internal.native.cancelable = child;
+    op.internal.native.cancelable = if (cancelable) child else null;
     loop.addInternal(child);
 }
 
@@ -243,7 +246,7 @@ fn onOpened(loop: *Loop, child: *Completion) void {
     native.fd = opened.fd;
     if (native.canceled) return closeWith(loop, op, error.Canceled);
     native.child = .{ .stat = .init(native.fd, null, .{}) };
-    addChild(loop, op, &native.child.stat.c, onStat);
+    addChild(loop, op, &native.child.stat.c, onStat, true);
 }
 
 fn onStat(loop: *Loop, child: *Completion) void {
@@ -259,7 +262,7 @@ fn onStat(loop: *Loop, child: *Completion) void {
 fn readNext(loop: *Loop, op: *FileReadAll) void {
     const native = &op.internal.native;
     native.child = .{ .read = .init(native.fd, .fromSlice(native.buffer.next(), &native.buffer.iov_storage)) };
-    addChild(loop, op, &native.child.read.c, onRead);
+    addChild(loop, op, &native.child.read.c, onRead, true);
 }
 
 fn onRead(loop: *Loop, child: *Completion) void {
@@ -288,9 +291,8 @@ fn closeWith(loop: *Loop, op: *FileReadAll, outcome: FileReadAll.Error!void) voi
     const native = &op.internal.native;
     native.outcome = outcome;
     native.child = .{ .close = .init(native.fd) };
-    addChild(loop, op, &native.child.close.c, onClosed);
     // A close is never canceled: the descriptor would leak.
-    native.cancelable = null;
+    addChild(loop, op, &native.child.close.c, onClosed, false);
 }
 
 fn onClosed(loop: *Loop, child: *Completion) void {

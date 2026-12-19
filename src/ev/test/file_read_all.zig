@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const ev = @import("../root.zig");
 const os = @import("../../os/root.zig");
 const executeBlocking = @import("../blocking.zig").executeBlocking;
+const file_mod = @import("../file.zig");
 
 const LoopFixture = struct {
     thread_pool: ev.ThreadPool,
@@ -240,10 +241,10 @@ test "FileReadAll: takes the native route where the backend has one" {
     defer std.testing.allocator.free(result.data);
     try std.testing.expectEqualStrings("route", result.data);
 
-    const native = switch (comptime ev.Backend.capability(.file_open)) {
+    const native = switch (comptime file_mod.native_support) {
         .yes => true,
         .no => false,
         .maybe => f.loop.backend.selectedEngine() == .io_uring,
     };
-    try std.testing.expectEqualStrings(if (native) "native" else "thread_pool", @tagName(op.internal.route));
+    try std.testing.expectEqual(if (native) file_mod.Route.native else file_mod.Route.thread_pool, op.internal.route);
 }
