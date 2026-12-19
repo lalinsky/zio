@@ -1176,7 +1176,15 @@ pub fn checkCompletion(comp: *Completion, event: *const std.c.Kevent) CheckResul
             return .completed;
         },
         .mach_port => {
-            comp.setResult(.mach_port, {});
+            // A failed registration comes back as an EV_ERROR event, with no
+            // message on the port: reporting it ready would send the owner
+            // into a receive that blocks the loop.
+            if (event.flags & EV_ERROR != 0) {
+                log.err("kqueue: EVFILT_MACHPORT registration failed (port={}): errno {}", .{ event.ident, event.data });
+                comp.setError(error.Unexpected);
+            } else {
+                comp.setResult(.mach_port, {});
+            }
             return .completed;
         },
         .process_wait => {
