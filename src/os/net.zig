@@ -156,18 +156,14 @@ pub fn close(fd: fd_t) void {
             _ = windows.closesocket(fd);
         },
         else => {
-            while (true) {
-                const rc = posix.system.close(fd);
-                switch (posix.errno(rc)) {
-                    .SUCCESS => return,
-                    .INTR => continue,
-                    .BADF => unreachable, // sockfd is not a valid file descriptor - would be a bug
-                    // Note: EIO, ENOSPC, EDQUOT can occur but are rare; we treat them as unexpected
-                    else => |err| {
-                        unexpectedError(err) catch {};
-                        return;
-                    },
-                }
+            // Never retried on EINTR: the descriptor is released even then
+            // on the systems zio targets, and closing the number again could
+            // close an unrelated socket that reused it. See `fs.close`.
+            switch (posix.errno(posix.system.close(fd))) {
+                .SUCCESS, .INTR => return,
+                .BADF => unreachable, // sockfd is not a valid file descriptor - would be a bug
+                // Note: EIO, ENOSPC, EDQUOT can occur but are rare; we treat them as unexpected
+                else => |err| unexpectedError(err) catch {},
             }
         },
     }

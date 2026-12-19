@@ -1521,8 +1521,10 @@ pub fn poll(self: *Self, state: *LoopState, timeout: Duration) !bool {
         }
 
         // Handle EINTR by deferring to pending — resubmit after armWaker so the
-        // waker always gets priority over EINTR resubmissions.
-        if (cqe.res == -@as(i32, @backingInt(linux.E.INTR))) {
+        // waker always gets priority over EINTR resubmissions. Not a close:
+        // the descriptor is gone even when it reports EINTR, and closing the
+        // number again could close an unrelated file that reused it.
+        if (cqe.res == -eintr and !isClose(completion.op)) {
             self.pending.push(completion);
             continue;
         }
@@ -1583,6 +1585,18 @@ fn drainPending(self: *Self, state: *LoopState) void {
 /// The ops on the hot I/O path store their result inline; everything else goes
 /// through `storeResultSlow`, kept out of line so the common path doesn't pay
 /// for the frame of its largest arms.
+const eintr: i32 = @backingInt(linux.E.INTR);
+
+/// Whether `op` releases its descriptor. Linux frees the descriptor before
+/// a close can report EINTR, so a close is never retried and EINTR is its
+/// success.
+fn isClose(op: Op) bool {
+    return switch (op) {
+        .net_close, .file_close, .dir_close, .pipe_close => true,
+        else => false,
+    };
+}
+
 inline fn storeResult(self: *Self, c: *Completion, res: i32) void {
     switch (c.op) {
         .net_recv => {
@@ -1761,7 +1775,8 @@ noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
         },
 
         .file_close => {
-            if (res < 0) {
+            // EINTR still released the descriptor; see `isClose`.
+            if (res < 0 and res != -eintr) {
                 c.setError(fs.errnoToFileCloseError(@fromBackingInt(@intCast(-res))));
             } else {
                 c.setResult(.file_close, {});
@@ -1902,7 +1917,8 @@ noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
         },
 
         .dir_close => {
-            if (res < 0) {
+            // EINTR still released the descriptor; see `isClose`.
+            if (res < 0 and res != -eintr) {
                 c.setError(fs.errnoToFileCloseError(@fromBackingInt(@intCast(-res))));
             } else {
                 c.setResult(.dir_close, {});
@@ -1917,7 +1933,8 @@ noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
         },
         .pipe_create => unreachable, // Handled synchronously
         .pipe_close => {
-            if (res < 0) {
+            // EINTR still released the descriptor; see `isClose`.
+            if (res < 0 and res != -eintr) {
                 c.setError(fs.errnoToFileCloseError(@fromBackingInt(@intCast(-res))));
             } else {
                 c.setResult(.pipe_close, {});

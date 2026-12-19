@@ -1168,13 +1168,15 @@ pub fn close(fd: fd_t) FileCloseError!void {
         return;
     }
 
-    while (true) {
-        const rc = posix.system.close(fd);
-        switch (posix.errno(rc)) {
-            .SUCCESS => return,
-            .INTR => continue,
-            else => |err| return errnoToFileCloseError(err),
-        }
+    // Never retried on EINTR. Linux, FreeBSD and NetBSD release the
+    // descriptor even then, and macOS's close$NOCANCEL (what Zig binds)
+    // never reports EINTR before releasing it, so closing the number again
+    // could close an unrelated file that reused it. POSIX.1-2024 says the
+    // descriptor stays open, but no system zio targets does that; Go and
+    // Rust's std do not retry either.
+    switch (posix.errno(posix.system.close(fd))) {
+        .SUCCESS, .INTR => return,
+        else => |err| return errnoToFileCloseError(err),
     }
 }
 
