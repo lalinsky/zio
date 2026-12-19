@@ -63,10 +63,19 @@ pub const init: RwLock = .{};
 /// is currently held by any reader or writer.
 pub fn tryLock(self: *RwLock) bool {
     if (self.mutex.tryLock()) {
+        // Unlike `lock`, this never registers in `writer_mask`, so holding the
+        // mutex does not stop a reader from taking the fast path; the CAS
+        // catches one that raced in after `state` was loaded.
         const state = @atomicLoad(usize, &self.state, .seq_cst);
         if (state & reader_mask == 0) {
-            _ = @atomicRmw(usize, &self.state, .Or, is_writing, .seq_cst);
-            return true;
+            _ = @cmpxchgStrong(
+                usize,
+                &self.state,
+                state,
+                state | is_writing,
+                .seq_cst,
+                .seq_cst,
+            ) orelse return true;
         }
         self.mutex.unlock();
     }
@@ -458,4 +467,47 @@ test "RwLock canceled writer must not leave a semaphore permit" {
         try std.testing.expect(rwlock.tryLock());
         rwlock.unlock();
     }
+}
+
+test "RwLock tryLock does not race with readers" {
+    const runtime = try Runtime.init(std.testing.allocator, .{ .executors = .exact(2) });
+    defer runtime.deinit();
+
+    var rwlock = RwLock.init;
+
+    const TestFn = struct {
+        fn reader(rw: *RwLock) !void {
+            var i: usize = 0;
+            while (true) : (i += 1) {
+                if (rw.tryLockShared()) rw.unlockShared();
+                if (i % 1024 == 0) try yield();
+            }
+        }
+
+        fn writer(rw: *RwLock) !void {
+            for (0..100_000) |i| {
+                if (rw.tryLock()) {
+                    defer rw.unlock();
+                    // A reader that slipped in after tryLock() checked the
+                    // state would show up here.
+                    const state = @atomicLoad(usize, &rw.state, .seq_cst);
+                    try std.testing.expectEqual(0, state & reader_mask);
+                }
+                if (i % 1024 == 0) try yield();
+            }
+        }
+    };
+
+    // Consecutive spawns land on different executors, so the two race.
+    var reader_task = try runtime.spawn(TestFn.reader, .{&rwlock});
+    defer reader_task.cancel();
+    var writer_task = try runtime.spawn(TestFn.writer, .{&rwlock});
+    defer writer_task.cancel();
+
+    try writer_task.join();
+    reader_task.cancel();
+
+    // A reader that raced in also posts a permit when it leaves.
+    try std.testing.expectEqual(0, rwlock.semaphore.permits);
+    try std.testing.expectEqual(0, rwlock.state);
 }
