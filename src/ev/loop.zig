@@ -992,7 +992,10 @@ pub const Loop = struct {
             completion.reset();
         }
 
-        if (old.cancel_requested and completion.op != .group) {
+        // Only a request made before the first submission carries over.
+        // A dead completion retains the previous request for its callback.
+        const canceled_before_add = old.phase == .new and old.cancel_requested;
+        if (canceled_before_add and completion.op != .group) {
             completion.setError(error.Canceled);
             self.state.markCompleted(completion);
             return;
@@ -1004,13 +1007,13 @@ pub const Loop = struct {
 
                 if (group.remaining.load(.acquire) == 0) {
                     // Empty group - complete immediately
-                    if (old.cancel_requested) {
+                    if (canceled_before_add) {
                         group.c.setError(error.Canceled);
                     } else {
                         group.c.setResult(.group, {});
                     }
                     self.state.markCompleted(&group.c);
-                } else if (old.cancel_requested) {
+                } else if (canceled_before_add) {
                     self.addCanceledChildren(group);
                 } else if (group.race.load(.monotonic)) {
                     self.addRaceChildren(group);
@@ -1042,6 +1045,9 @@ pub const Loop = struct {
                 const work = completion.cast(Work);
                 work.completion_fn = loopWorkComplete;
                 work.completion_context = @ptrCast(self);
+                // A reused work item still carries `.completed` or `.canceled`
+                // from its previous run; the pool only runs `.pending` work.
+                work.state.store(.pending, .release);
                 if (self.thread_pool) |thread_pool| {
                     self.state.pool_inflight += 1;
                     thread_pool.submit(work);
