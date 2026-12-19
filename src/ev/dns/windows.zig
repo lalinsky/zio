@@ -66,6 +66,8 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
     if (op.canonical_name_buffer != null) hints.ai_flags = @bitCast(windows.AI{ .CANONNAME = true });
 
     internal.overlapped = std.mem.zeroes(windows.OVERLAPPED);
+    // Counted before the call: the routine can run before it returns.
+    loop.beginExternal();
     const rc = windows.GetAddrInfoExW(
         @ptrCast(&internal.name),
         @ptrCast(&internal.port),
@@ -78,13 +80,9 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
         completionRoutine,
         &internal.cancel_handle,
     );
-    if (rc == windows.WSA_IO_PENDING) {
-        // The routine may already be running, but it cannot hand the lookup
-        // back to this loop before this thread processes completions.
-        loop.beginExternal();
-        return;
-    }
+    if (rc == windows.WSA_IO_PENDING) return;
     // Done without the routine: an immediate answer or failure.
+    loop.abortExternal();
     if (rc == 0) {
         setResult(op);
     } else {

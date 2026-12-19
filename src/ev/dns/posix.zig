@@ -33,7 +33,9 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
     lw.work = Work.init(work, null);
     lw.work.completion_fn = Loop.loopLinkedWorkComplete;
     lw.work.completion_context = @ptrCast(&lw.linked_context);
-    loop.beginExternal();
+    // Pool work finishes through `loopLinkedWorkComplete`, and
+    // `ThreadPool.stop` joins the worker, so this is not `beginExternal`.
+    loop.state.pool_inflight += 1;
     thread_pool.submit(&lw.work);
 }
 
