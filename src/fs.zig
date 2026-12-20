@@ -280,28 +280,26 @@ pub const Dir = struct {
     /// caller. Fails with `error.StreamTooLong` if the file holds more than
     /// `limit` bytes.
     pub fn readFileAlloc(self: Dir, path: []const u8, allocator: std.mem.Allocator, limit: std.Io.Limit) ReadFileAllocError![]u8 {
-        const file = try self.openFile(path, .{});
-        defer file.close();
-        var r = file.reader(&.{});
-        return r.interface.allocRemaining(allocator, limit) catch |err| switch (err) {
-            error.ReadFailed => return readerError(&r),
-            else => |e| return e,
-        };
+        var op = ev.FileReadAll.init(.{ .dir = self.fd, .path = path, .allocator = allocator, .limit = limit });
+        try waitForIo(&op.c);
+        return (try op.getResult()).data;
     }
 
     /// Read the whole file at `path` into `buffer`, returning the filled part.
     /// Fails with `error.StreamTooLong` if the file does not fit.
     pub fn readFileBuf(self: Dir, path: []const u8, buffer: []u8) ReadFileError![]u8 {
-        const file = try self.openFile(path, .{});
-        defer file.close();
-        var r = file.reader(&.{});
-        const n = r.interface.readSliceShort(buffer) catch return readerError(&r);
-        if (n == buffer.len) {
-            var probe: [1]u8 = undefined;
-            const extra = r.interface.readSliceShort(&probe) catch return readerError(&r);
-            if (extra != 0) return error.StreamTooLong;
-        }
-        return buffer[0..n];
+        var fba: std.heap.FixedBufferAllocator = .init(buffer);
+        var op = ev.FileReadAll.init(.{ .dir = self.fd, .path = path, .allocator = fba.allocator(), .limit = .limited(buffer.len) });
+        try waitForIo(&op.c);
+        const result = op.getResult() catch |err| return switch (err) {
+            // The limit stops the read before the buffer runs out, so this
+            // only means the file does not fit.
+            error.OutOfMemory => error.StreamTooLong,
+            else => |e| e,
+        };
+        // The data starts at the buffer, except for an empty file, which
+        // allocates nothing.
+        return buffer[0..result.data.len];
     }
 
     pub const WriteFileError = CreateFileError || File.WriteError;
@@ -2741,6 +2739,8 @@ test "Dir: writeFile, readFileAlloc and readFileBuf" {
     var small: [10]u8 = undefined;
     try std.testing.expectError(error.StreamTooLong, t.dir.readFileBuf("data.txt", &small));
     try std.testing.expectEqual(0, (try t.dir.readFileBuf("empty.txt", &.{})).len);
+    // An empty file still gives back a slice of the caller's buffer.
+    try std.testing.expectEqual(@as([*]u8, &buf), (try t.dir.readFileBuf("empty.txt", &buf)).ptr);
 
     try std.testing.expectError(error.FileNotFound, t.dir.readFileBuf("missing.txt", &buf));
 }

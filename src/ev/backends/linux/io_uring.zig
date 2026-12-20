@@ -123,6 +123,7 @@ pub fn capability(comptime op: Op) Support {
         .async,
         .work,
         .net_lookup,
+        .file_read_all,
         .net_open,
         .net_bind,
         .net_listen,
@@ -607,7 +608,7 @@ fn resubmit(self: *Self, state: *LoopState, c: *Completion) void {
 /// from an EINTR/SQ-full resubmission (reuse them).
 fn submitInner(self: *Self, state: *LoopState, comptime op: Op, c: *Completion, is_new: bool) void {
     switch (op) {
-        .group, .timer, .async, .work, .net_lookup => unreachable, // Managed by the loop
+        .group, .timer, .async, .work, .net_lookup, .file_read_all => unreachable, // Managed by the loop
 
         // Synchronous operations (no io_uring support or always immediate)
         .net_open => {
@@ -1641,7 +1642,7 @@ inline fn storeResult(self: *Self, c: *Completion, res: i32) void {
 noinline fn storeResultSlow(self: *Self, c: *Completion, res: i32) void {
     switch (c.op) {
         .net_recv, .net_send, .net_accept, .file_read, .file_write => unreachable, // storeResult
-        .group, .timer, .async, .work, .net_lookup => unreachable,
+        .group, .timer, .async, .work, .net_lookup, .file_read_all => unreachable,
         .net_open => unreachable,
         // Reached from drainPending's cancel path; CQEs take the reap loop's
         // own call to these.

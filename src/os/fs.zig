@@ -268,6 +268,17 @@ pub const DirOpenError = error{
     Unexpected,
 };
 
+/// The most bytes one read or write call may ask for. Larger requests fail
+/// on some systems instead of returning short: macOS and the BSDs reject more
+/// than `INT_MAX`, and Windows takes a 32-bit length. Linux transfers at most
+/// this much per call anyway.
+pub const max_rw_count: usize = switch (builtin.os.tag) {
+    .linux => 0x7ffff000,
+    .windows => std.math.maxInt(u32),
+    .macos, .ios, .tvos, .watchos, .visionos, .freebsd, .netbsd, .openbsd, .dragonfly => std.math.maxInt(i32),
+    else => std.math.maxInt(isize),
+};
+
 pub const FileReadError = error{
     AccessDenied,
     WouldBlock,

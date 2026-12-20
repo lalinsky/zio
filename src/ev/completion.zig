@@ -23,6 +23,7 @@ const Timeout = @import("../time.zig").Timeout;
 const Clock = @import("../time.zig").Clock;
 
 pub const NetLookup = @import("dns/root.zig").NetLookup;
+pub const FileReadAll = @import("file.zig").FileReadAll;
 
 /// Compile-time classification of where an operation can execute. `maybe`
 /// reserves both the backend scratch and fallback state; the Loop resolves the
@@ -86,6 +87,7 @@ pub const Op = enum {
     net_close,
     net_send_file,
     net_lookup,
+    file_read_all,
     file_open,
     file_create,
     file_close,
@@ -154,6 +156,7 @@ pub const Op = enum {
             .net_shutdown => NetShutdown,
             .net_send_file => NetSendFile,
             .net_lookup => NetLookup,
+            .file_read_all => FileReadAll,
             .file_open => FileOpen,
             .file_create => FileCreate,
             .file_close => FileClose,
@@ -224,6 +227,7 @@ pub const Op = enum {
             NetShutdown => .net_shutdown,
             NetSendFile => .net_send_file,
             NetLookup => .net_lookup,
+            FileReadAll => .file_read_all,
             FileOpen => .file_open,
             FileCreate => .file_create,
             FileClose => .file_close,

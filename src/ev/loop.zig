@@ -20,6 +20,8 @@ const NetSend = @import("completion.zig").NetSend;
 const NetSendFile = @import("completion.zig").NetSendFile;
 const NetLookup = @import("completion.zig").NetLookup;
 const dns = @import("dns/root.zig");
+const file = @import("file.zig");
+const FileReadAll = @import("completion.zig").FileReadAll;
 const ReadBuf = @import("buf.zig").ReadBuf;
 const WriteBuf = @import("buf.zig").WriteBuf;
 const os = @import("../os/root.zig");
@@ -869,6 +871,7 @@ pub const Loop = struct {
                 }
             },
             .net_lookup => dns.cancel(self, completion.cast(NetLookup)),
+            .file_read_all => file.cancel(self, completion.cast(FileReadAll)),
             .net_send_file => {
                 const op = completion.cast(NetSendFile);
                 switch (comptime Backend.capability(.net_send_file)) {
@@ -897,7 +900,9 @@ pub const Loop = struct {
         }
     }
 
-    fn cancelLinkedWork(self: *Loop, completion: *Completion, linked_work: *DelegatedWork) void {
+    /// Cancels pool work submitted on behalf of `completion`, re-sending the
+    /// interrupt until the worker acknowledges it. Loop thread only.
+    pub fn cancelLinkedWork(self: *Loop, completion: *Completion, linked_work: *DelegatedWork) void {
         const thread_pool = self.thread_pool orelse unreachable;
         thread_pool.cancel(&linked_work.work);
         if (linked_work.token.isCanceling()) {
@@ -1077,6 +1082,10 @@ pub const Loop = struct {
             },
             .net_lookup => {
                 dns.start(self, completion.cast(NetLookup));
+                return;
+            },
+            .file_read_all => {
+                file.start(self, completion.cast(FileReadAll));
                 return;
             },
             .net_send_file => {
