@@ -212,6 +212,9 @@ fn readAll(op: *FileReadAll) FileReadAll.Error!FileReadAll.Result {
     errdefer buffer.deinit();
     while (true) {
         const n = try fs.readv(fd, ReadBuf.fromSlice(buffer.next(), &buffer.iov_storage).iovecs);
+        // As on the native route: a canceled read with more to come reports
+        // the cancel, not the limit. The read itself may have taken it in.
+        if (n > 0) try os.syscall_cancel.checkCanceled();
         if (try buffer.advance(n)) break;
     }
     return .{ .data = try buffer.finish(), .stat = info };

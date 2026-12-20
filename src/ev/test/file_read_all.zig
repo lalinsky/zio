@@ -242,13 +242,13 @@ test "FileReadAll: takes the native route where the backend has one" {
     defer std.testing.allocator.free(result.data);
     try std.testing.expectEqualStrings("route", result.data);
 
-    const native = switch (comptime file_mod.native_support) {
-        .yes => true,
-        .no => false,
-        .maybe => f.loop.backend.selectedEngine() == .io_uring,
+    // From the backend, not from `native_support`, so a wrong rule there
+    // fails here. Backends that read files themselves sequence the steps,
+    // even where the open, stat and close still go to the pool.
+    const native = switch (comptime ev_backend.backend) {
+        .io_uring, .iocp => true,
+        .linux => f.loop.backend.selectedEngine() == .io_uring,
+        .epoll, .poll, .kqueue => false,
     };
-    // Backends that read files themselves sequence the steps, even where
-    // the open, stat and close still go to the pool.
-    if (comptime ev_backend.backend == .iocp or ev_backend.backend == .io_uring) try std.testing.expect(native);
     try std.testing.expectEqual(if (native) file_mod.Route.native else file_mod.Route.thread_pool, op.internal.route);
 }
