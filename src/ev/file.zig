@@ -8,9 +8,12 @@
 //! route when the operation starts:
 //!
 //!   - `native`: open, stat, reads and close as child completions, on a
-//!     backend that does all four itself (io_uring). No thread is held.
+//!     backend that reads files itself (io_uring, IOCP). Each child goes
+//!     wherever the loop sends it: on IOCP the open, stat and close still
+//!     take the thread pool, but the reads do not.
 //!   - `thread_pool`: the whole sequence as one thread-pool job, so a backend
-//!     without native file I/O pays one round trip instead of one per step.
+//!     that would send every step to the pool pays one round trip instead of
+//!     one per step.
 //!
 //! Without a loop (`executeBlocking`) the sequence runs on the calling thread.
 
@@ -34,7 +37,10 @@ const ReadBuf = @import("buf.zig").ReadBuf;
 ///
 /// The result's `data` belongs to the caller, who frees it with the same
 /// allocator. On error nothing stays allocated. To read into a buffer the
-/// caller already has, pass a `std.heap.FixedBufferAllocator` over it.
+/// caller already has, pass a `std.heap.FixedBufferAllocator` over it and
+/// set `limit` to the buffer's length. Without the limit, a file that reports
+/// no size (in /proc or /sys) grows the buffer in 4 KiB steps and can fail
+/// with `error.OutOfMemory` even though it fits.
 ///
 /// With a loop, the allocator is called from the loop's thread or from a
 /// thread-pool thread while the operation runs, so it must not be one that
@@ -85,9 +91,11 @@ pub const FileReadAll = struct {
 
 pub const Route = enum { native, thread_pool };
 
-/// Whether the backend may do every step itself. `.maybe` is decided per
-/// loop when the operation starts.
-pub const native_support = blk: {
+/// Whether to sequence the steps as child completions. A backend that reads
+/// files itself does; elsewhere only one that does every step itself would,
+/// and `.maybe` is decided per loop when the operation starts.
+pub const native_support: completion_mod.Support = blk: {
+    if (Backend.supports_nonblocking_file_io) break :blk .yes;
     const ops = [_]completion_mod.Op{ .file_open, .file_stat, .file_read_streaming, .file_close };
     var support: completion_mod.Support = .yes;
     for (ops) |op| switch (Backend.capability(op)) {
@@ -118,6 +126,9 @@ const Native = struct {
     cancelable: ?*Completion = null,
     canceled: bool = false,
     fd: fs.fd_t = undefined,
+    /// From the open, so the reads reach the OS the way the loop set the
+    /// handle up for (on IOCP, overlapped through the port).
+    streaming_route: completion_mod.StreamingRoute = undefined,
     stat: fs.FileStatInfo = undefined,
     buffer: Buffer = undefined,
     /// What to report once the file is closed.
@@ -244,6 +255,7 @@ fn onOpened(loop: *Loop, child: *Completion) void {
     native.cancelable = null;
     const opened = native.child.open.getResult() catch |err| return nativeFinish(loop, op, err);
     native.fd = opened.fd;
+    native.streaming_route = opened.streaming_route;
     if (native.canceled) return closeWith(loop, op, error.Canceled);
     native.child = .{ .stat = .init(native.fd, null, .{}) };
     addChild(loop, op, &native.child.stat.c, onStat, true);
@@ -262,6 +274,7 @@ fn onStat(loop: *Loop, child: *Completion) void {
 fn readNext(loop: *Loop, op: *FileReadAll) void {
     const native = &op.internal.native;
     native.child = .{ .read = .init(native.fd, .fromSlice(native.buffer.next(), &native.buffer.iov_storage)) };
+    native.child.read.streaming_route = native.streaming_route;
     addChild(loop, op, &native.child.read.c, onRead, true);
 }
 
@@ -270,11 +283,12 @@ fn onRead(loop: *Loop, child: *Completion) void {
     const native = &op.internal.native;
     native.cancelable = null;
     const n = native.child.read.getResult() catch |err| return failRead(loop, op, err);
+    // Before `advance`, which may grow the buffer or fail at the limit: a
+    // canceled read with more to come reports the cancel. One that hit the
+    // end of the file has finished and keeps its result.
+    if (n > 0 and native.canceled) return failRead(loop, op, error.Canceled);
     const done = native.buffer.advance(n) catch |err| return failRead(loop, op, err);
-    if (!done) {
-        if (native.canceled) return failRead(loop, op, error.Canceled);
-        return readNext(loop, op);
-    }
+    if (!done) return readNext(loop, op);
     const data = native.buffer.finish() catch |err| return failRead(loop, op, err);
     op.result_private_do_not_touch = .{ .data = data, .stat = native.stat };
     closeWith(loop, op, {});

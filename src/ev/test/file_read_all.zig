@@ -4,6 +4,7 @@ const ev = @import("../root.zig");
 const os = @import("../../os/root.zig");
 const executeBlocking = @import("../blocking.zig").executeBlocking;
 const file_mod = @import("../file.zig");
+const ev_backend = @import("../backend.zig");
 
 const LoopFixture = struct {
     thread_pool: ev.ThreadPool,
@@ -246,5 +247,8 @@ test "FileReadAll: takes the native route where the backend has one" {
         .no => false,
         .maybe => f.loop.backend.selectedEngine() == .io_uring,
     };
+    // Backends that read files themselves sequence the steps, even where
+    // the open, stat and close still go to the pool.
+    if (comptime ev_backend.backend == .iocp or ev_backend.backend == .io_uring) try std.testing.expect(native);
     try std.testing.expectEqual(if (native) file_mod.Route.native else file_mod.Route.thread_pool, op.internal.route);
 }
