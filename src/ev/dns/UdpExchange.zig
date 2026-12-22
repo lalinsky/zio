@@ -29,6 +29,7 @@ const net = @import("../../os/net.zig");
 const os_time = @import("../../os/time.zig");
 const Duration = @import("../../time.zig").Duration;
 const Stopwatch = @import("../../time.zig").Stopwatch;
+const Timeout = @import("../../time.zig").Timeout;
 const message = @import("message.zig");
 const dns = @import("root.zig");
 const Address = dns.NetLookup.Address;
@@ -169,11 +170,15 @@ fn onConnected(loop: *Loop, child: *Completion) void {
     }
     transfer.send = .init(self.handle, transfer.slots[0..count], .{});
     transfer.recv = .init(self.handle, .fromSlice(&transfer.recv_buf, &transfer.recv_iov), .{});
-    transfer.timer = .init(.{ .duration = self.options.timeout });
+    const timeout: Timeout = .{ .duration = self.options.timeout };
+    transfer.timer = .init(timeout);
+    transfer.timer.c.userdata = self;
+    transfer.timer.c.callback = onTimeout;
     transfer.running = 3;
     self.addChild(loop, &transfer.send.c, onSent);
     self.addChild(loop, &transfer.recv.c, onReceived);
-    self.addChild(loop, &transfer.timer.c, onTimeout);
+    // Unlike `add`, counts from now and not from the loop's last poll.
+    loop.setTimer(&transfer.timer, timeout);
 }
 
 fn onSent(loop: *Loop, child: *Completion) void {

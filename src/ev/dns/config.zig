@@ -148,8 +148,9 @@ fn fallback(comptime T: type, allocator: std.mem.Allocator) !*Parsed(T) {
 
 /// Brings a loop's `Config` up to date, reading only files that have changed.
 ///
-/// A file that cannot be read keeps its previous version, and one that is
-/// missing or not ours to read is replaced by the fallback.
+/// A file that is missing or not ours to read is replaced by the fallback. One
+/// that cannot be read for another reason keeps its previous version. If there
+/// is none, lookups go on without the hosts file, but fail without resolv.conf.
 ///
 /// Follows the same rules as `UdpExchange`: `on_done` is called exactly once,
 /// after a cancel as well, as the last thing and with nothing running anymore.
@@ -164,7 +165,7 @@ pub const ConfigLoad = struct {
     pub const Outcome = enum {
         /// `Config.snapshot` can be used.
         ready,
-        /// There is no memory for even the fallbacks.
+        /// There is no version of a file to go on with.
         failed,
         canceled,
     };
@@ -273,7 +274,8 @@ fn FileLoad(comptime T: type) type {
                 => if (source.current != null and source.stat == null) return,
                 else => {
                     log.warn("dns: failed to load {s}: {}", .{ source.path, err });
-                    if (source.current != null) return;
+                    // Its fallback could be asking the wrong server.
+                    if (source.current != null or T == ResolvConf) return;
                 },
             }
             const file = fallback(T, loop.allocator) catch |e| {
@@ -429,6 +431,24 @@ test "ConfigLoad: a failed reload keeps what is there" {
     f.loop.allocator = std.testing.allocator;
     try std.testing.expectEqual(.ready, try f.run());
     try f.expectServer("10.0.0.100:53");
+}
+
+test "ConfigLoad: no fallback for a resolv.conf that fails to load" {
+    var f: Fixture = undefined;
+    try f.init("unreadable");
+    defer f.deinit();
+    try Fixture.write(f.config.resolv_conf.path, "nameserver 10.0.0.53\n" ++ @as([8192]u8, @splat('#')));
+    f.config.hosts.install(try fallback(Hosts, std.testing.allocator), null);
+
+    // Enough memory for the fallback, but not for the file.
+    var buffer: [4096]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&buffer);
+    f.loop.allocator = fba.allocator();
+    try std.testing.expectEqual(.failed, try f.run());
+
+    f.loop.allocator = std.testing.allocator;
+    try std.testing.expectEqual(.ready, try f.run());
+    try f.expectServer("10.0.0.53:53");
 }
 
 test "ConfigLoad: canceled at every point" {
