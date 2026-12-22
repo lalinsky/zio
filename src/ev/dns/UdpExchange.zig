@@ -255,7 +255,8 @@ fn childDone(self: *UdpExchange, loop: *Loop) void {
     const transfer = &self.stage.transfer;
     transfer.running -= 1;
     if (transfer.running > 0) return;
-    // The last reply may have been received together with the timeout.
+    // The last reply may have been received together with the timeout. The
+    // caller must not ask again with nothing left to ask.
     if (self.outcome != .canceled and self.allAnswered()) self.outcome = .answered;
     self.close(loop);
 }

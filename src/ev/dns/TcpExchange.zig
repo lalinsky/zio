@@ -26,6 +26,7 @@ const Loop = @import("../loop.zig").Loop;
 const net = @import("../../os/net.zig");
 const os_time = @import("../../os/time.zig");
 const Duration = @import("../../time.zig").Duration;
+const Timeout = @import("../../time.zig").Timeout;
 const message = @import("message.zig");
 const dns = @import("root.zig");
 const Address = dns.NetLookup.Address;
@@ -55,8 +56,8 @@ pub const Options = struct {
 options: Options,
 /// Set once the exchange is over. Can still change during the cleanup.
 outcome: ?Outcome,
-/// Valid from `on_done` if the outcome is `answered`. `reply.msg` is allocated
-/// with the loop's allocator and belongs to the caller.
+/// Valid from `on_done` if the outcome is `answered`. The caller must free
+/// `reply.msg` with the loop's allocator.
 reply: message.Reply,
 
 handle: @FieldType(NetClose, "handle"),
@@ -89,9 +90,13 @@ pub fn start(self: *TcpExchange, loop: *Loop, options: Options) void {
     self.transferred = 0;
     self.data = null;
 
-    self.timer = .init(.{ .duration = options.timeout });
+    const timeout: Timeout = .{ .duration = options.timeout };
+    self.timer = .init(timeout);
+    self.timer.c.userdata = self;
+    self.timer.c.callback = onTimeout;
     self.timer_running = true;
-    self.addChild(loop, &self.timer.c, onTimeout);
+    // Unlike `add`, counts from now and not from the loop's last poll.
+    loop.setTimer(&self.timer, timeout);
 
     self.step = .{ .open = .init(
         .fromPosix(options.server.any.family),
@@ -182,10 +187,9 @@ fn onReceived(loop: *Loop, child: *Completion) void {
     // Zero is the end of the stream.
     const received = self.step.recv.getResult() catch 0;
     if (received == 0) self.end(loop, .failed);
-    self.transferred += received;
+    if (self.outcome != null) return self.close(loop);
 
-    // Before looking at the outcome: the end of the reply may have been
-    // received together with the timeout.
+    self.transferred += received;
     if (self.transferred == self.target().len) {
         if (self.data) |data| self.takeReply(loop, data) else self.allocateReply(loop);
     }
@@ -194,7 +198,6 @@ fn onReceived(loop: *Loop, child: *Completion) void {
 }
 
 fn allocateReply(self: *TcpExchange, loop: *Loop) void {
-    if (self.outcome != null) return;
     const len = std.mem.readInt(u16, &self.len_buf, .big);
     if (len < message.header_len) return self.end(loop, .failed);
     self.data = loop.allocator.alloc(u8, len) catch return self.end(loop, .failed);
@@ -206,7 +209,6 @@ fn takeReply(self: *TcpExchange, loop: *Loop, data: []const u8) void {
     // There is nowhere left to get the rest from.
     if (reply.truncated) return self.end(loop, .failed);
     self.reply = reply;
-    if (self.outcome == .timeout) self.outcome = .answered;
     self.end(loop, .answered);
 }
 
@@ -259,7 +261,6 @@ fn checkDone(self: *TcpExchange, loop: *Loop) void {
 
 // -- Tests ---------------------------------------------------------------------
 
-const builtin = @import("builtin");
 const NetAccept = completion_mod.NetAccept;
 const TestReply = message.TestReply;
 
@@ -271,12 +272,14 @@ const Fixture = struct {
     query: message.Query,
     exchange: TcpExchange,
     done_count: usize,
+    /// Where `onDone` starts the exchange once more.
+    retry_address: ?Address,
 
     listener: net.fd_t,
     address: Address,
     accept: NetAccept,
     conn: net.fd_t,
-    op: union { recv: NetRecv, send: NetSend, close: NetClose, timer: Timer },
+    op: union { recv: NetRecv, send: NetSend, close: NetClose },
     in_buf: [512]u8,
     in_len: usize,
     in_iov: [1]net.iovec,
@@ -289,9 +292,8 @@ const Fixture = struct {
         /// One byte at a time.
         answer_slowly,
         answer_large,
-        /// The end of the reply arrives while the loop is stalled past the timeout.
-        answer_late,
         hang_up,
+        hang_up_halfway,
         stop_halfway,
         wrong_question,
         truncated,
@@ -304,6 +306,7 @@ const Fixture = struct {
         errdefer self.loop.deinit();
         self.behavior = behavior;
         self.done_count = 0;
+        self.retry_address = null;
         self.in_len = 0;
         try self.query.init(1, "example.com", .a);
 
@@ -329,6 +332,10 @@ const Fixture = struct {
     fn begin(self: *Fixture, timeout: Duration) void {
         self.accept = .init(self.listener, null, null);
         self.addServerOp(&self.accept.c, onAccepted);
+        self.startExchange(timeout);
+    }
+
+    fn startExchange(self: *Fixture, timeout: Duration) void {
         self.exchange.start(&self.loop, .{
             .server = &self.address,
             .query = &self.query,
@@ -348,6 +355,11 @@ const Fixture = struct {
     fn onDone(loop: *Loop, exchange: *TcpExchange) void {
         const self: *Fixture = @ptrCast(@alignCast(exchange.options.userdata.?));
         self.done_count += 1;
+        if (self.retry_address) |address| {
+            self.retry_address = null;
+            self.address = address;
+            return self.startExchange(.fromSeconds(10));
+        }
         loop.cancel(&self.accept.c);
     }
 
@@ -402,16 +414,15 @@ const Fixture = struct {
             else => reply.len,
         };
         std.mem.writeInt(u16, self.out_buf[0..2], @intCast(len), .big);
-        const sent_len = if (self.behavior == .stop_halfway) len / 2 else len;
+        const sent_len = switch (self.behavior) {
+            .stop_halfway, .hang_up_halfway => len / 2,
+            else => len,
+        };
         self.out = self.out_buf[0 .. 2 + sent_len];
     }
 
     fn sendNext(self: *Fixture) void {
-        const len = switch (self.behavior) {
-            .answer_slowly => 1,
-            .answer_late => 2,
-            else => self.out.len,
-        };
+        const len = if (self.behavior == .answer_slowly) 1 else self.out.len;
         self.op = .{ .send = .init(self.conn, .fromSlice(self.out[0..len], &self.out_iov), .{}) };
         self.addServerOp(&self.op.send.c, onServerSent);
     }
@@ -420,22 +431,8 @@ const Fixture = struct {
         const self = fromOp(c);
         const len = self.op.send.getResult() catch return self.hangUp();
         self.out = self.out[len..];
-        if (self.out.len == 0) return self.receive();
-        if (self.behavior != .answer_late) return self.sendNext();
-
-        // Gives the exchange time to read the length.
-        self.op = .{ .timer = .init(.{ .duration = .fromMilliseconds(20) }) };
-        self.addServerOp(&self.op.timer.c, onSendLate);
-    }
-
-    fn onSendLate(_: *Loop, c: *Completion) void {
-        const self = fromOp(c);
-        self.out_iov[0] = net.iovecConstFromSlice(self.out);
-        const len = net.send(self.conn, &self.out_iov, .{}) catch |err| {
-            std.debug.panic("test server failed to reply: {}", .{err});
-        };
-        std.debug.assert(len == self.out.len);
-        os_time.sleep(short_timeout);
+        if (self.out.len > 0) return self.sendNext();
+        if (self.behavior == .hang_up_halfway) return self.hangUp();
         self.receive();
     }
 
@@ -462,16 +459,27 @@ test "TcpExchange: answered" {
     }
 }
 
-test "TcpExchange: a reply that is waiting when the timeout passes counts" {
+test "TcpExchange: the timeout counts from the start, however long ago the loop polled" {
     var f: Fixture = undefined;
-    try f.init(.answer_late);
+    try f.init(.answer);
     defer f.deinit();
-    try std.testing.expectEqual(.answered, try f.run(Fixture.short_timeout));
+    os_time.sleep(.fromMilliseconds(600));
+    try std.testing.expectEqual(.answered, try f.run(.fromMilliseconds(500)));
     f.freeReply();
 }
 
+test "TcpExchange: no memory for the reply is a failure" {
+    var f: Fixture = undefined;
+    try f.init(.answer);
+    defer f.deinit();
+    const allocator = f.loop.allocator;
+    f.loop.allocator = std.testing.failing_allocator;
+    defer f.loop.allocator = allocator;
+    try std.testing.expectEqual(.failed, try f.run(.fromSeconds(10)));
+}
+
 test "TcpExchange: an incomplete or wrong reply is a failure" {
-    for ([_]Fixture.Behavior{ .hang_up, .wrong_question, .truncated, .short_length }) |behavior| {
+    for ([_]Fixture.Behavior{ .hang_up, .hang_up_halfway, .wrong_question, .truncated, .short_length }) |behavior| {
         var f: Fixture = undefined;
         try f.init(behavior);
         defer f.deinit();
@@ -498,7 +506,10 @@ test "TcpExchange: canceled at every point" {
                 if (f.done_count == 0) try f.loop.poll(.max);
             }
             const finished = f.done_count > 0;
-            if (!finished) f.exchange.cancel(&f.loop);
+            if (!finished) {
+                f.exchange.cancel(&f.loop);
+                f.exchange.cancel(&f.loop);
+            }
             try f.loop.run();
             try std.testing.expectEqual(1, f.done_count);
             if (finished) {
@@ -512,21 +523,39 @@ test "TcpExchange: canceled at every point" {
     }
 }
 
-test "TcpExchange: a server that is not listening is a failure" {
-    // Other systems may retry a refused connection first.
-    if (builtin.os.tag != .linux) return error.SkipZigTest;
+/// An address that was just given up, so nothing listens there.
+fn unusedAddress() !Address {
+    const fd = try net.socket(.ipv4, .stream, .ip, .{ .nonblocking = true });
+    defer net.close(fd);
+    var address: Address = .{ .in = .{
+        .family = net.AF.INET,
+        .port = 0,
+        .addr = @bitCast([4]u8{ 127, 0, 0, 1 }),
+        .zero = @splat(0),
+    } };
+    var len: net.socklen_t = @sizeOf(net.sockaddr.in);
+    try net.bind(fd, &address.any, len);
+    try net.getsockname(fd, &address.any, &len);
+    return address;
+}
 
+test "TcpExchange: a server that is not listening is a failure" {
     var f: Fixture = undefined;
     try f.init(.answer);
     defer f.deinit();
-
-    const unused = try net.socket(.ipv4, .stream, .ip, .{ .nonblocking = true });
-    {
-        defer net.close(unused);
-        f.address.in.port = 0;
-        var len: net.socklen_t = @sizeOf(net.sockaddr.in);
-        try net.bind(unused, &f.address.any, len);
-        try net.getsockname(unused, &f.address.any, &len);
-    }
+    f.address = try unusedAddress();
     try std.testing.expectEqual(.failed, try f.run(.fromSeconds(30)));
+}
+
+test "TcpExchange: started again from on_done" {
+    var f: Fixture = undefined;
+    try f.init(.answer);
+    defer f.deinit();
+    f.retry_address = f.address;
+    f.address = try unusedAddress();
+    f.begin(.fromSeconds(30));
+    try f.loop.run();
+    try std.testing.expectEqual(2, f.done_count);
+    try std.testing.expectEqual(.answered, f.exchange.getOutcome());
+    f.freeReply();
 }
