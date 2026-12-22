@@ -120,6 +120,9 @@ pub const Reply = struct {
     rcode: RCode,
     /// The server left records out; the full reply is available over TCP.
     truncated: bool,
+    /// The server does not resolve names for us, and has nothing to say about
+    /// this one either. Not an answer that there are no records.
+    referral: bool,
     answers_pos: usize,
     answer_count: u16,
 
@@ -153,6 +156,9 @@ pub const Reply = struct {
             .qtype = query.qtype,
             .rcode = rcode,
             .truncated = flags & 0x0200 != 0,
+            .referral = rcode == .no_error and flags & 0x0480 == 0 and // neither AA nor RA
+                std.mem.readInt(u16, msg[6..8], .big) == 0 and // ANCOUNT
+                std.mem.readInt(u16, msg[10..12], .big) == 0, // ARCOUNT
             .answers_pos = pos,
             .answer_count = std.mem.readInt(u16, msg[6..8], .big),
         };
@@ -266,13 +272,13 @@ pub const TestReply = struct {
     buf: [max_udp_size]u8 = undefined,
     len: usize,
 
-    pub const Options = struct { rcode: RCode = .no_error, truncated: bool = false };
+    pub const Options = struct { rcode: RCode = .no_error, truncated: bool = false, recursion: bool = true };
 
     /// `query` is the message as received by the server.
     pub fn init(query: []const u8, options: Options) TestReply {
         var self: TestReply = .{ .len = query.len - opt_len };
         @memcpy(self.buf[0..self.len], query[0..self.len]);
-        const flags = 0x8180 | @as(u16, @backingInt(options.rcode)) | if (options.truncated) @as(u16, 0x0200) else 0;
+        const flags = 0x8100 | (if (options.recursion) @as(u16, 0x0080) else 0) | @as(u16, @backingInt(options.rcode)) | if (options.truncated) @as(u16, 0x0200) else 0;
         std.mem.writeInt(u16, self.buf[2..4], flags, .big);
         std.mem.writeInt(u16, self.buf[10..12], 0, .big); // ARCOUNT
         return self;

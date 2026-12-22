@@ -206,8 +206,6 @@ fn allocateReply(self: *TcpExchange, loop: *Loop) void {
 
 fn takeReply(self: *TcpExchange, loop: *Loop, data: []const u8) void {
     const reply = message.Reply.parse(data, self.options.query) orelse return self.end(loop, .failed);
-    // There is nowhere left to get the rest from.
-    if (reply.truncated) return self.end(loop, .failed);
     self.reply = reply;
     self.end(loop, .answered);
 }
@@ -296,7 +294,6 @@ const Fixture = struct {
         hang_up_halfway,
         stop_halfway,
         wrong_question,
-        truncated,
         short_length,
     };
     const short_timeout: Duration = .fromMilliseconds(200);
@@ -402,7 +399,7 @@ const Fixture = struct {
     }
 
     fn prepare(self: *Fixture) void {
-        var reply: TestReply = .init(self.query.datagram(), .{ .truncated = self.behavior == .truncated });
+        var reply: TestReply = .init(self.query.datagram(), .{});
         reply.add(1, &.{ 10, 0, 0, 1 });
         if (self.behavior == .wrong_question) reply.buf[message.header_len + 1] = 'x';
 
@@ -479,7 +476,7 @@ test "TcpExchange: no memory for the reply is a failure" {
 }
 
 test "TcpExchange: an incomplete or wrong reply is a failure" {
-    for ([_]Fixture.Behavior{ .hang_up, .hang_up_halfway, .wrong_question, .truncated, .short_length }) |behavior| {
+    for ([_]Fixture.Behavior{ .hang_up, .hang_up_halfway, .wrong_question, .short_length }) |behavior| {
         var f: Fixture = undefined;
         try f.init(behavior);
         defer f.deinit();

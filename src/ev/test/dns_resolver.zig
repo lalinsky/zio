@@ -91,7 +91,7 @@ const Server = struct {
         const len = try net.recvfrom(self.udp, &iov, .{}, &peer.any, &peer_len);
         if (len == 0) return false;
         self.udp_queries += 1;
-        const reply = answer(buf[0..len], false) orelse return true;
+        const reply = answer(buf[0..len], if (self.udp_queries == 1) .first_udp else .udp) orelse return true;
         const out = [_]net.iovec_const{net.iovecConstFromSlice(reply.bytes())};
         _ = try net.sendto(self.udp, &out, .{}, &peer.any, peer_len);
         return true;
@@ -109,14 +109,14 @@ const Server = struct {
             self.refuse_tcp -= 1;
             return;
         }
-        const reply = answer(buf[2..len], true).?;
+        const reply = answer(buf[2..len], .tcp).?;
         var prefix: [2]u8 = undefined;
         std.mem.writeInt(u16, &prefix, @intCast(reply.len), .big);
         const out = [_]net.iovec_const{ net.iovecConstFromSlice(&prefix), net.iovecConstFromSlice(reply.bytes()) };
         _ = net.send(conn, &out, .{}) catch return; // canceled lookup
     }
 
-    fn answer(query: []const u8, tcp: bool) ?TestReply {
+    fn answer(query: []const u8, how: enum { first_udp, udp, tcp }) ?TestReply {
         var buf: [256]u8 = undefined;
         const name = message.decodeName(query, message.header_len, &buf) catch unreachable;
         const is_a = query[query.len - 14] == 1; // the low byte of QTYPE
@@ -130,14 +130,19 @@ const Server = struct {
         if (is(name, "half.test") and !is_a) return null;
         if (is(name, "servfail.test")) return .init(query, .{ .rcode = .serv_fail });
         if (is(name, "refused.test")) return .init(query, .{ .rcode = .refused });
-        const truncated = std.mem.startsWith(u8, name, "big") and is_a and !tcp;
+        if (how == .first_udp) {
+            if (is(name, "missing.test")) return .init(query, .{ .rcode = .serv_fail });
+            if (is(name, "v4.test")) return .init(query, .{ .recursion = false });
+        }
+        const cut_tcp = is(name, "bigger.test") and how == .tcp;
+        const truncated = std.mem.startsWith(u8, name, "big") and is_a and (how != .tcp or cut_tcp);
         const known = [_][]const u8{ "both.test", "v4.test", "half.test", "big.test", "bigger.test", "host.b.test", "bad.test" };
         for (known) |k| {
             if (is(name, k)) break;
         } else return .init(query, .{ .rcode = .nx_domain });
 
         var reply: TestReply = .init(query, .{ .truncated = truncated });
-        if (truncated) return reply;
+        if (truncated and !cut_tcp) return reply;
         if (is(name, "bad.test")) {
             reply.add(if (is_a) 1 else 28, "bad");
         } else if (is_a) {
@@ -180,7 +185,7 @@ const Fixture = struct {
         if (options.timeout) |timeout| conf.value.timeout = timeout;
         const files = &self.loop.dns_config;
         files.resolv_conf.install(conf, null);
-        files.hosts.install(try config.parse(Hosts, self.loop.allocator, "10.1.1.1 main.test alias.test\n"), null);
+        files.hosts.install(try config.parse(Hosts, self.loop.allocator, "10.1.1.1 main.test alias.test\n::1 v4.test\n"), null);
         files.next_check = .{ .value = std.math.maxInt(time.TimeInt) };
     }
 
@@ -227,9 +232,10 @@ test "NetLookup resolver: names that need no server" {
     try f.expect("::1", .ipv6, "::1", "6");
     try std.testing.expectError(error.AddressFamilyUnsupported, f.lookup("::1", .ipv4));
     try f.expect("alias.test", null, "main.test", "4");
+    try f.expect("ALIAS.test.", null, "main.test", "4");
     try f.expect("localhost", null, "localhost", "64");
     try f.expect("a.LOCALHOST.", .ipv4, "localhost", "4");
-    for ([_][]const u8{ "", ".", "a..b", "nul\x00.test" }) |name| {
+    for ([_][]const u8{ "", ".", "a..b", "nul\x00.test", "a b", "127.1", "a.onion" }) |name| {
         try std.testing.expectError(error.UnknownHostName, f.lookup(name, null));
     }
     f.server.stop();
@@ -243,10 +249,11 @@ test "NetLookup resolver: addresses of either family" {
     try f.expect("both.test", null, "both.test", "6464");
     try f.expect("both.test", .ipv4, "both.test", "44");
     try f.expect("both.test", .ipv6, "both.test", "66");
-    try f.expect("v4.test.", null, "v4.test", "44");
-    try std.testing.expectError(error.UnknownHostName, f.lookup("v4.test", .ipv6));
+    // The hosts file has only an IPv6 address for this one.
+    try f.expect("v4.test.", .ipv4, "v4.test", "44");
+    try f.expect("v4.test", null, "v4.test", "6");
     f.server.stop();
-    try std.testing.expectEqual(2 + 1 + 1 + 2 + 1, f.server.udp_queries);
+    try std.testing.expectEqual(2 + 1 + 1 + 1, f.server.udp_queries);
 }
 
 test "NetLookup resolver: search domains" {
@@ -269,6 +276,61 @@ test "NetLookup resolver: server errors are retried, then reported" {
     try std.testing.expectError(error.NameServerFailure, f.lookup("bad.test", .ipv4));
     f.server.stop();
     try std.testing.expectEqual(3 * 4, f.server.udp_queries);
+}
+
+test "NetLookup resolver: a failure does not matter once another server answers" {
+    // The first server answers with a failure, a referral, or not at all.
+    {
+        var f: Fixture = undefined;
+        try f.init(.{});
+        defer f.deinit();
+        try std.testing.expectError(error.UnknownHostName, f.lookup("missing.test", .ipv4));
+        f.server.stop();
+        try std.testing.expectEqual(2, f.server.udp_queries);
+    }
+    {
+        var f: Fixture = undefined;
+        try f.init(.{});
+        defer f.deinit();
+        try f.expect("v4.test", .ipv4, "v4.test", "44");
+        f.server.stop();
+        try std.testing.expectEqual(2, f.server.udp_queries);
+    }
+    {
+        var f: Fixture = undefined;
+        try f.init(.{ .dead_first = true });
+        defer f.deinit();
+        try std.testing.expectError(error.UnknownHostName, f.lookup("host.b.test", .ipv6));
+        f.server.stop();
+    }
+}
+
+test "NetLookup resolver: servers take turns with rotate" {
+    var f: Fixture = undefined;
+    try f.init(.{ .conf = "options rotate attempts:1\n", .dead_first = true });
+    defer f.deinit();
+    for (0..4) |_| try f.expect("both.test", .ipv4, "both.test", "44");
+    try std.testing.expectEqual(4, f.loop.dns_config.rotation);
+    f.server.stop();
+}
+
+test "NetLookup resolver: the system option and its cancellation" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    for ([_]bool{ false, true }) |canceled| {
+        f.op = .init(.{ .name = "127.0.0.1", .port = 80, .addrs = &f.addrs, .system = true });
+        f.loop.add(&f.op.c);
+        if (canceled) f.loop.cancel(&f.op.c);
+        try f.loop.run();
+        if (f.op.getResult()) |result| {
+            try std.testing.expectEqual(1, result.count);
+        } else |err| {
+            // The pool may have been faster than the cancel.
+            try std.testing.expect(canceled and err == error.Canceled);
+        }
+    }
+    f.server.stop();
 }
 
 test "NetLookup resolver: a server that is down is skipped" {
@@ -303,6 +365,15 @@ test "NetLookup resolver: truncated replies are fetched over TCP" {
         try std.testing.expectEqual(1 + refuse_tcp, f.server.tcp_queries);
         try std.testing.expectEqual(2 + refuse_tcp, f.server.udp_queries);
     }
+}
+
+test "NetLookup resolver: a reply truncated over TCP too is used" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    try f.expect("bigger.test", .ipv4, "bigger.test", "44");
+    f.server.stop();
+    try std.testing.expectEqual(1, f.server.tcp_queries);
 }
 
 test "NetLookup resolver: answers beyond the buffer are dropped" {

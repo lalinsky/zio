@@ -336,14 +336,18 @@ const Fixture = struct {
     config: Config,
     load: ConfigLoad,
     done_count: usize,
+    path_bufs: [2][64]u8,
 
     fn init(self: *Fixture, comptime name: []const u8) !void {
         try self.thread_pool.init(.{ .min_threads = 1, .max_threads = 2 });
         errdefer self.thread_pool.deinit();
         try self.loop.init(.{ .thread_pool = &self.thread_pool, .allocator = std.testing.allocator });
+        // Other test runs may use the same directory.
+        var id: u64 = undefined;
+        try os.posix.getrandom(std.mem.asBytes(&id));
         self.config = .{
-            .hosts = .{ .path = "zio-test-" ++ name ++ "-hosts" },
-            .resolv_conf = .{ .path = "zio-test-" ++ name ++ "-resolv.conf" },
+            .hosts = .{ .path = try std.fmt.bufPrint(&self.path_bufs[0], "zio-test-{x}-" ++ name ++ "-hosts", .{id}) },
+            .resolv_conf = .{ .path = try std.fmt.bufPrint(&self.path_bufs[1], "zio-test-{x}-" ++ name ++ "-resolv.conf", .{id}) },
         };
         self.done_count = 0;
     }

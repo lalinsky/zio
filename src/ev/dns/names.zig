@@ -8,6 +8,19 @@ const std = @import("std");
 /// The longest name DNS can encode, as text without the root dot.
 pub const max_len = 253;
 
+/// Whether servers may be asked about the name. Leaves out what cannot be a
+/// host name, what looks like an address, and Tor's `.onion` (RFC 7686).
+pub fn isForDns(name: []const u8) bool {
+    var numeric = true;
+    for (name) |c| switch (c) {
+        '0'...'9', '.' => {},
+        'a'...'z', 'A'...'Z', '-', '_' => numeric = false,
+        else => return false,
+    };
+    const bare = if (std.mem.endsWith(u8, name, ".")) name[0 .. name.len - 1] else name;
+    return !numeric and !std.ascii.endsWithIgnoreCase(bare, ".onion");
+}
+
 /// Goes through the names a host name may stand for: the name as it is, and
 /// with each search domain appended. A name with at least `ndots` dots is
 /// tried as it is first, any other last. A trailing dot turns the search off.
@@ -55,6 +68,15 @@ fn expectNames(expected: []const []const u8, name: []const u8, search: []const [
     var buf: [max_len]u8 = undefined;
     for (expected) |e| try std.testing.expectEqualStrings(e, it.next(&buf) orelse return error.MissingName);
     try std.testing.expectEqual(null, it.next(&buf));
+}
+
+test "isForDns" {
+    for ([_][]const u8{ "a", "a.b.", "1a.2", "_srv.x-y.test", "onion", "xonion." }) |name| {
+        try std.testing.expect(isForDns(name));
+    }
+    for ([_][]const u8{ "", ".", "127.1", "10.0.0.1.", "a b", "a/b", "\xc3\xa1.test", "a.onion", "a.ONION." }) |name| {
+        try std.testing.expect(!isForDns(name));
+    }
 }
 
 test "NameIterator" {

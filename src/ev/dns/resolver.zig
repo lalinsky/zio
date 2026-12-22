@@ -26,12 +26,16 @@ const zio_net = @import("../../net.zig");
 const message = @import("message.zig");
 const config = @import("config.zig");
 const NameIterator = @import("names.zig").NameIterator;
+const isForDns = @import("names.zig").isForDns;
 const max_text_len = @import("names.zig").max_len;
 const UdpExchange = @import("UdpExchange.zig");
 const TcpExchange = @import("TcpExchange.zig");
 const dns = @import("root.zig");
 const NetLookup = dns.NetLookup;
 const Address = NetLookup.Address;
+
+/// How many of the configured servers are used. The limit of libc.
+const max_servers = 3;
 
 pub const Internal = struct {
     op: *NetLookup,
@@ -41,6 +45,9 @@ pub const Internal = struct {
     name_buf: [max_text_len]u8,
     /// Reported when no name has addresses.
     err: NetLookup.Error,
+    /// The last failure of a server asked about the current name. Does not
+    /// matter once another server settles the questions.
+    server_err: NetLookup.Error,
 
     /// What is asked about the current name. A question is settled once it has
     /// a reply that is not truncated.
@@ -158,7 +165,8 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
     const snapshot = loop.dns_config.snapshot();
     self.snapshot = snapshot;
 
-    if (snapshot.hosts.value.lookupByName(op.name)) |entry| {
+    const bare = if (std.mem.endsWith(u8, op.name, ".")) op.name[0 .. op.name.len - 1] else op.name;
+    if (snapshot.hosts.value.lookupByName(bare)) |entry| {
         var answer: Answer = .{ .op = op };
         // An entry answers the lookup even when nothing fits the buffer.
         var found = false;
@@ -169,7 +177,7 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
             addr.setPort(op.port);
             if (!answer.add(addr)) break;
         }
-        if (found) return finish(loop, self, answer.result(entry.canonical_name orelse op.name));
+        if (found) return finish(loop, self, answer.result(entry.canonical_name orelse bare));
     }
 
     if (isLocalhost(op.name)) {
@@ -180,6 +188,7 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
         return finish(loop, self, answer.result("localhost"));
     }
 
+    if (!isForDns(op.name)) return finish(loop, self, error.UnknownHostName);
     const conf = &snapshot.resolv_conf.value;
     self.names = .init(op.name, conf.search, conf.ndots);
     self.first_server = if (conf.rotate) loop.dns_config.nextRotation() else 0;
@@ -195,6 +204,7 @@ fn isLocalhost(name: []const u8) bool {
 fn askNextName(loop: *Loop, self: *Internal) void {
     dropReplies(loop, self);
     while (self.names.next(&self.name_buf)) |name| {
+        if (!isForDns(name)) continue;
         prepareQuestions(self, name) catch |err| switch (err) {
             error.InvalidName => continue,
             error.Unexpected => |e| return finish(loop, self, e),
@@ -227,9 +237,14 @@ fn dropReplies(loop: *Loop, self: *Internal) void {
     }
 }
 
+fn usedServers(self: *Internal) []const zio_net.IpAddress {
+    const servers = self.snapshot.?.resolv_conf.value.servers;
+    return servers[0..@min(servers.len, max_servers)];
+}
+
 /// The server for the current try.
 fn currentServer(self: *Internal) *const Address {
-    const servers = self.snapshot.?.resolv_conf.value.servers;
+    const servers = usedServers(self);
     return @ptrCast(&servers[(self.first_server + self.tries) % servers.len]);
 }
 
@@ -237,7 +252,7 @@ fn currentServer(self: *Internal) *const Address {
 /// after the last one.
 fn askServer(loop: *Loop, self: *Internal) void {
     const conf = &self.snapshot.?.resolv_conf.value;
-    if (self.tries == conf.servers.len * conf.attempts) return conclude(loop, self);
+    if (self.tries == usedServers(self).len * conf.attempts) return conclude(loop, self);
     self.stage = .{ .udp = undefined };
     self.stage.udp.start(loop, .{
         .server = currentServer(self),
@@ -252,7 +267,7 @@ fn onUdpDone(loop: *Loop, exchange: *UdpExchange) void {
     const self: *Internal = @ptrCast(@alignCast(exchange.options.userdata.?));
     if (exchange.getOutcome() == .canceled) return finish(loop, self, error.Canceled);
     for (self.activeQuestions()) |*question| {
-        if (question.reply == null) self.err = error.TemporaryNameServerFailure else checkReply(self, question);
+        if (question.reply == null) self.server_err = error.TemporaryNameServerFailure else checkReply(self, question);
     }
     proceed(loop, self);
 }
@@ -269,10 +284,12 @@ fn onTcpDone(loop: *Loop, exchange: *TcpExchange) void {
         .answered => {
             self.tcp_replies[index] = exchange.reply.msg;
             question.reply = exchange.reply;
+            // There is nowhere to get more from, so make do with what is there.
+            question.reply.?.truncated = false;
             checkReply(self, question);
             if (question.reply == null) dropReply(loop, self, index);
         },
-        .timeout, .failed => self.err = error.TemporaryNameServerFailure,
+        .timeout, .failed => self.server_err = error.TemporaryNameServerFailure,
     }
     proceed(loop, self);
 }
@@ -287,12 +304,12 @@ fn checkReply(self: *Internal, question: *UdpExchange.Question) void {
     const reply = &question.reply.?;
     switch (reply.rcode) {
         .no_error => {
-            if (reply.truncated or isWellFormed(reply)) return;
-            self.err = error.NameServerFailure;
+            if (reply.truncated or (!reply.referral and isWellFormed(reply))) return;
+            self.server_err = error.NameServerFailure;
         },
         .nx_domain => return,
-        .serv_fail => self.err = error.TemporaryNameServerFailure,
-        else => self.err = error.NameServerFailure,
+        .serv_fail => self.server_err = error.TemporaryNameServerFailure,
+        else => self.server_err = error.NameServerFailure,
     }
     question.reply = null;
 }
@@ -336,6 +353,8 @@ fn conclude(loop: *Loop, self: *Internal) void {
             if (reply.rcode != .no_error) continue;
             replies[count] = reply.addresses();
             count += 1;
+        } else {
+            self.err = self.server_err;
         }
     }
 
