@@ -6,7 +6,11 @@
 //! `NetLookup` never reaches the I/O backend. The loop drives it with other
 //! completion primitives, picking a route for the platform at compile time:
 //!
-//!   - `thread_pool`: blocking `getaddrinfo` on the loop's thread pool.
+//!   - `resolver`: our own resolver, on the loop's sockets. All POSIX systems
+//!     except Darwin. Names it leaves to the system go to `getaddrinfo` on the
+//!     loop's thread pool.
+//!   - `thread_pool`: blocking `getaddrinfo` on the loop's thread pool. Darwin
+//!     without the kqueue backend.
 //!   - `darwin`: libinfo's `getaddrinfo_async_start`, whose reply port is
 //!     watched by a `MachPort` child completion. Needs the kqueue backend.
 //!   - `windows`: `GetAddrInfoExW` with a completion routine, which hands the
@@ -28,15 +32,21 @@ const root = @This();
 const posix_impl = @import("posix.zig");
 const darwin_impl = @import("darwin.zig");
 const windows_impl = @import("windows.zig");
+const resolver_impl = @import("resolver.zig");
 
-pub const Route = enum { thread_pool, darwin, windows };
+pub const Route = enum { resolver, thread_pool, darwin, windows };
 
+/// Darwin and Windows have asynchronous resolvers of their own. Everything else
+/// uses ours. Its pieces connect UDP sockets, and touch their state without
+/// locks, so every child completion has to finish on the loop it was added to.
+/// With epoll and kqueue that holds for a socket only one loop ever uses, which
+/// theirs are.
 pub const route: Route = if (builtin.os.tag == .windows)
     .windows
-else if (builtin.os.tag.isDarwin() and backend.backend == .kqueue)
-    .darwin
+else if (builtin.os.tag.isDarwin())
+    if (backend.backend == .kqueue) .darwin else .thread_pool
 else
-    .thread_pool;
+    .resolver;
 
 /// The longest name a lookup accepts, in bytes. Longer names cannot be
 /// encoded in a DNS message, so they fail with `UnknownHostName`.
@@ -47,7 +57,7 @@ pub const NetLookup = struct {
 
     c: Completion,
     result_private_do_not_touch: Result = undefined,
-    internal: Internal = .{},
+    internal: Internal = if (route == .resolver) .{ .system = .{} } else .{},
 
     name: []const u8,
     port: u16,
@@ -58,6 +68,7 @@ pub const NetLookup = struct {
     /// Receives the canonical name when non-null. A canonical name that does
     /// not fit is dropped.
     canonical_name_buffer: ?[]u8,
+    system: bool,
 
     pub const Family = enum { ipv4, ipv6 };
 
@@ -94,9 +105,17 @@ pub const NetLookup = struct {
         family: ?Family = null,
         addrs: []Address,
         canonical_name_buffer: ?[]u8 = null,
+        /// Always use the system's resolver, which is `getaddrinfo`. Our own
+        /// only knows the hosts file and DNS. Set this for names that come from
+        /// other sources in `nsswitch.conf`, such as LDAP or containers.
+        system: bool = false,
     };
 
     const Internal = switch (route) {
+        .resolver => union(enum) {
+            system: posix_impl.Internal,
+            own: resolver_impl.Internal,
+        },
         .thread_pool => posix_impl.Internal,
         .darwin => darwin_impl.Internal,
         .windows => windows_impl.Internal,
@@ -110,6 +129,7 @@ pub const NetLookup = struct {
             .family = options.family,
             .addrs = options.addrs,
             .canonical_name_buffer = options.canonical_name_buffer,
+            .system = options.system,
         };
     }
 
@@ -121,7 +141,15 @@ pub const NetLookup = struct {
 /// Starts the lookup. Called by `Loop.add` on the loop's thread.
 pub fn start(loop: *Loop, op: *NetLookup) void {
     switch (route) {
-        .thread_pool => posix_impl.start(loop, op),
+        .resolver => {
+            if (op.system or resolver_impl.needsSystem(op.name)) {
+                op.internal = .{ .system = .{} };
+                return posix_impl.start(loop, op, &op.internal.system);
+            }
+            op.internal = .{ .own = undefined };
+            resolver_impl.start(loop, op, &op.internal.own);
+        },
+        .thread_pool => posix_impl.start(loop, op, &op.internal),
         .darwin => darwin_impl.start(loop, op),
         .windows => windows_impl.start(loop, op),
     }
@@ -132,7 +160,11 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
 /// finished first.
 pub fn cancel(loop: *Loop, op: *NetLookup) void {
     switch (route) {
-        .thread_pool => posix_impl.cancel(loop, op),
+        .resolver => switch (op.internal) {
+            .system => |*internal| posix_impl.cancel(loop, internal),
+            .own => |*internal| resolver_impl.cancel(loop, internal),
+        },
+        .thread_pool => posix_impl.cancel(loop, &op.internal),
         .darwin => darwin_impl.cancel(loop, op),
         .windows => windows_impl.cancel(loop, op),
     }
@@ -166,6 +198,14 @@ pub fn familyHint(family: ?NetLookup.Family) i32 {
         .ipv4 => net.AF.INET,
         .ipv6 => net.AF.INET6,
     } else net.AF.UNSPEC;
+}
+
+pub fn addressLen(addr: *const NetLookup.Address) net.socklen_t {
+    return switch (addr.any.family) {
+        net.AF.INET => @sizeOf(net.sockaddr.in),
+        net.AF.INET6 => @sizeOf(net.sockaddr.in6),
+        else => unreachable,
+    };
 }
 
 /// Appends one resolver address to the result, skipping families other than

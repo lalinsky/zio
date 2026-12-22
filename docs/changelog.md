@@ -69,6 +69,11 @@ All notable changes to this project will be documented in this file.
   8 connections ran at about half the throughput on a 48-thread machine) and woke more
   executors than needed otherwise.
 
+- DNS lookups on Linux and the BSDs now use a new built-in resolver by default with every
+  backend. Set `RuntimeOptions.dns.custom_resolver` to `false` to use `getaddrinfo`.
+
+- The built-in DNS resolver no longer caches answers or merges identical lookups.
+
 - `zio.debug_io` suspends the calling task only for logging and printing; everything else
   blocks the calling thread, and it no longer opens sockets, runs anything concurrently or
   takes timeouts.
@@ -132,6 +137,8 @@ All notable changes to this project will be documented in this file.
 - Fixed accept errors that belong to a single queued connection being reported as
   unexpected or fatal, and a crash in accept on Windows.
 
+- Fixed the built-in DNS resolver returning IPv6 addresses first on machines without IPv6.
+
 - Fixed `Server.accept` not timing out while queued connections kept failing.
 
 - Fixed Windows terminating the process right after delivering a `terminate` signal, before
@@ -139,6 +146,8 @@ All notable changes to this project will be documented in this file.
 
 - Fixed an operation with a timeout dropping its result when it completed while its task was
   being canceled.
+
+- Fixed the built-in DNS resolver not finding names with a trailing dot in `/etc/hosts`.
 
 - Fixed `Socket.receiveMsg` not returning the length of the received control data.
 

@@ -22,13 +22,13 @@ pub const Internal = struct {
     linked_work: DelegatedWork = .{},
 };
 
-pub fn start(loop: *Loop, op: *NetLookup) void {
+pub fn start(loop: *Loop, op: *NetLookup, internal: *Internal) void {
     const thread_pool = loop.thread_pool orelse {
         op.c.setError(error.NoThreadPool);
         loop.state.markCompleted(&op.c);
         return;
     };
-    const lw = &op.internal.linked_work;
+    const lw = &internal.linked_work;
     lw.linked_context = .{ .loop = loop, .linked = &op.c };
     lw.work = Work.init(work, null);
     lw.work.completion_fn = Loop.loopLinkedWorkComplete;
@@ -39,9 +39,9 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
     thread_pool.submit(&lw.work);
 }
 
-pub fn cancel(loop: *Loop, op: *NetLookup) void {
+pub fn cancel(loop: *Loop, internal: *Internal) void {
     const thread_pool = loop.thread_pool orelse return;
-    thread_pool.cancel(&op.internal.linked_work.work);
+    thread_pool.cancel(&internal.linked_work.work);
 }
 
 fn work(w: *Work) void {

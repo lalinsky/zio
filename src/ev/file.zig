@@ -141,7 +141,8 @@ const Native = struct {
     outcome: FileReadAll.Error!void = {},
 };
 
-fn useNative(loop: *Loop) bool {
+/// Whether the loop reads files itself, without the thread pool.
+pub fn readsNatively(loop: *Loop) bool {
     return switch (native_support) {
         .yes => true,
         .no => false,
@@ -152,7 +153,7 @@ fn useNative(loop: *Loop) bool {
 
 /// Starts the operation. Called by `Loop.add` on the loop's thread.
 pub fn start(loop: *Loop, op: *FileReadAll) void {
-    if (useNative(loop)) {
+    if (readsNatively(loop)) {
         op.internal.route = .native;
         return nativeStart(loop, op);
     }
