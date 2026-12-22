@@ -111,7 +111,9 @@ pub const NetLookup = struct {
         family: ?Family = null,
         addrs: []Address,
         canonical_name_buffer: ?[]u8 = null,
-        /// Always use the system's resolver, where we would use our own.
+        /// Always use the system's resolver, `getaddrinfo` on Linux. Our own
+        /// only knows the hosts file and DNS. Set this for names that come from
+        /// other sources in `nsswitch.conf`, such as LDAP or containers.
         system: bool = false,
     };
 

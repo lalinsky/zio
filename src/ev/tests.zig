@@ -31,6 +31,7 @@ test {
         _ = @import("dns/UdpExchange.zig");
         _ = @import("dns/TcpExchange.zig");
         _ = @import("dns/config.zig");
+        _ = @import("dns/address_order.zig");
     }
     if (dns.route == .resolver) _ = @import("test/dns_resolver.zig");
     _ = @import("test/file_read_all.zig");

@@ -6,6 +6,7 @@ const net = @import("../../os/net.zig");
 const time = @import("../../time.zig");
 const message = @import("../dns/message.zig");
 const config = @import("../dns/config.zig");
+const address_order = @import("../dns/address_order.zig");
 const Hosts = @import("../../dns/resolver/hosts.zig").Hosts;
 const ResolvConf = @import("../../dns/resolver/resolvconf.zig").ResolvConf;
 
@@ -216,11 +217,13 @@ const Fixture = struct {
         const result = try self.lookup(name, family);
         try std.testing.expectEqualStrings(canonical, result.canonical_name.?);
         try std.testing.expectEqual(families.len, result.count);
-        for (self.addrs[0..result.count], families) |addr, expected| {
-            const actual: u8 = if (addr.any.family == net.AF.INET) '4' else '6';
-            try std.testing.expectEqual(expected, actual);
+        // The order depends on the routes this machine has.
+        var ip4_count: usize = 0;
+        for (self.addrs[0..result.count]) |addr| {
+            if (addr.any.family == net.AF.INET) ip4_count += 1;
             try std.testing.expectEqual(80, std.mem.bigToNative(u16, addr.in.port));
         }
+        try std.testing.expectEqual(std.mem.countScalar(u8, families, '4'), ip4_count);
     }
 };
 
@@ -374,6 +377,28 @@ test "NetLookup resolver: a reply truncated over TCP too is used" {
     try f.expect("bigger.test", .ipv4, "bigger.test", "44");
     f.server.stop();
     try std.testing.expectEqual(1, f.server.tcp_queries);
+}
+
+test "NetLookup resolver: the preferred addresses come first" {
+    var f: Fixture = undefined;
+    try f.init(.{});
+    defer f.deinit();
+    const all = try f.lookup("both.test", null);
+    var candidates: [4]address_order.Candidate = undefined;
+    for (&candidates, f.addrs[0..all.count]) |*candidate, addr| candidate.* = .{ .addr = addr };
+    address_order.sort(&candidates);
+    for (&candidates, f.addrs[0..all.count]) |*candidate, *addr| {
+        try std.testing.expectEqual(addr.any.family, candidate.addr.any.family);
+    }
+
+    // A small buffer gets the best ones.
+    const best = f.addrs[0].any.family;
+    f.op = .init(.{ .name = "both.test", .port = 80, .addrs = f.addrs[0..1] });
+    f.loop.add(&f.op.c);
+    try f.loop.run();
+    try std.testing.expectEqual(1, (try f.op.getResult()).count);
+    try std.testing.expectEqual(best, f.addrs[0].any.family);
+    f.server.stop();
 }
 
 test "NetLookup resolver: answers beyond the buffer are dropped" {

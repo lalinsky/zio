@@ -25,6 +25,8 @@ const file = @import("../file.zig");
 const zio_net = @import("../../net.zig");
 const message = @import("message.zig");
 const config = @import("config.zig");
+const address_order = @import("address_order.zig");
+const Hosts = @import("../../dns/resolver/hosts.zig").Hosts;
 const NameIterator = @import("names.zig").NameIterator;
 const isForDns = @import("names.zig").isForDns;
 const max_text_len = @import("names.zig").max_len;
@@ -120,19 +122,36 @@ fn finish(loop: *Loop, self: *Internal, result: NetLookup.Error!NetLookup.Result
     loop.state.markCompleted(&op.c);
 }
 
-/// Collects addresses into the caller's buffer.
+/// Collects the addresses of a host, all of them, so that the caller gets the
+/// best ones even if not everything fits its buffer.
 const Answer = struct {
     op: *NetLookup,
-    count: usize = 0,
+    allocator: std.mem.Allocator,
+    candidates: std.ArrayList(address_order.Candidate) = .empty,
 
-    /// Returns false once the buffer is full.
-    fn add(self: *Answer, addr: zio_net.IpAddress) bool {
-        const out: *const Address = @ptrCast(&addr);
-        return dns.appendAddress(self.op, &self.count, &out.any, dns.addressLen(out));
+    fn deinit(self: *Answer) void {
+        self.candidates.deinit(self.allocator);
     }
 
-    fn result(self: Answer, canonical_name: []const u8) NetLookup.Result {
-        return .{ .count = self.count, .canonical_name = dns.storeCanonicalName(self.op, canonical_name) };
+    /// Leaves out addresses of a family that was not asked for.
+    fn add(self: *Answer, addr: zio_net.IpAddress) error{SystemResources}!void {
+        if (!wantsFamily(self.op, addr.getFamily())) return;
+        const out: *const Address = @ptrCast(&addr);
+        self.candidates.append(self.allocator, .{ .addr = out.* }) catch return error.SystemResources;
+    }
+
+    fn isEmpty(self: *const Answer) bool {
+        return self.candidates.items.len == 0;
+    }
+
+    /// Hands the addresses to the caller, in the order to try them.
+    fn result(self: *Answer, canonical_name: []const u8) NetLookup.Result {
+        address_order.sort(self.candidates.items);
+        var count: usize = 0;
+        for (self.candidates.items) |*candidate| {
+            if (!dns.appendAddress(self.op, &count, &candidate.addr.any, dns.addressLen(&candidate.addr))) break;
+        }
+        return .{ .count = count, .canonical_name = dns.storeCanonicalName(self.op, canonical_name) };
     }
 };
 
@@ -146,9 +165,10 @@ fn wantsFamily(op: *const NetLookup, family: zio_net.IpAddress.Family) bool {
 
 fn literal(op: *NetLookup, addr: zio_net.IpAddress) NetLookup.Error!NetLookup.Result {
     if (!wantsFamily(op, addr.getFamily())) return error.AddressFamilyUnsupported;
-    var answer: Answer = .{ .op = op };
-    _ = answer.add(addr);
-    return answer.result(op.name);
+    const out: *const Address = @ptrCast(&addr);
+    var count: usize = 0;
+    _ = dns.appendAddress(op, &count, &out.any, dns.addressLen(out));
+    return .{ .count = count, .canonical_name = dns.storeCanonicalName(op, op.name) };
 }
 
 fn onLoaded(loop: *Loop, load: *config.ConfigLoad) void {
@@ -165,34 +185,37 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
     const snapshot = loop.dns_config.snapshot();
     self.snapshot = snapshot;
 
-    const bare = if (std.mem.endsWith(u8, op.name, ".")) op.name[0 .. op.name.len - 1] else op.name;
-    if (snapshot.hosts.value.lookupByName(bare)) |entry| {
-        var answer: Answer = .{ .op = op };
-        // An entry answers the lookup even when nothing fits the buffer.
-        var found = false;
-        for (entry.addrs) |entry_addr| {
-            if (!wantsFamily(op, entry_addr.getFamily())) continue;
-            found = true;
-            var addr = entry_addr;
-            addr.setPort(op.port);
-            if (!answer.add(addr)) break;
-        }
-        if (found) return finish(loop, self, answer.result(entry.canonical_name orelse bare));
-    }
-
-    if (isLocalhost(op.name)) {
-        var answer: Answer = .{ .op = op };
-        const loopback6 = @as([15]u8, @splat(0)) ++ .{1};
-        if (wantsFamily(op, .ipv6)) _ = answer.add(.initIp6(loopback6, op.port, 0, 0));
-        if (wantsFamily(op, .ipv4)) _ = answer.add(.initIp4(.{ 127, 0, 0, 1 }, op.port));
-        return finish(loop, self, answer.result("localhost"));
-    }
+    if (localAnswer(op, loop.allocator, &snapshot.hosts.value)) |local| {
+        if (local) |result| return finish(loop, self, result);
+    } else |err| return finish(loop, self, err);
 
     if (!isForDns(op.name)) return finish(loop, self, error.UnknownHostName);
     const conf = &snapshot.resolv_conf.value;
     self.names = .init(op.name, conf.search, conf.ndots);
     self.first_server = if (conf.rotate) loop.dns_config.nextRotation() else 0;
     askNextName(loop, self);
+}
+
+/// The answer to names that no server has to be asked about.
+fn localAnswer(op: *NetLookup, allocator: std.mem.Allocator, hosts: *const Hosts) error{SystemResources}!?NetLookup.Result {
+    var answer: Answer = .{ .op = op, .allocator = allocator };
+    defer answer.deinit();
+
+    const bare = if (std.mem.endsWith(u8, op.name, ".")) op.name[0 .. op.name.len - 1] else op.name;
+    if (hosts.lookupByName(bare)) |entry| {
+        for (entry.addrs) |entry_addr| {
+            var addr = entry_addr;
+            addr.setPort(op.port);
+            try answer.add(addr);
+        }
+        if (!answer.isEmpty()) return answer.result(entry.canonical_name orelse bare);
+    }
+    if (isLocalhost(op.name)) {
+        try answer.add(.initIp6(@as([15]u8, @splat(0)) ++ .{1}, op.port, 0, 0));
+        try answer.add(.initIp4(.{ 127, 0, 0, 1 }, op.port));
+        return answer.result("localhost");
+    }
+    return null;
 }
 
 /// Whether the name is `localhost` or below it (RFC 6761).
@@ -346,54 +369,42 @@ fn proceed(loop: *Loop, self: *Internal) void {
 /// Ends the lookup if the current name has addresses, even if one family has
 /// no reply. Otherwise goes on with the next name.
 fn conclude(loop: *Loop, self: *Internal) void {
-    var replies: [UdpExchange.max_questions]message.AddressIterator = undefined;
-    var count: usize = 0;
     for (self.activeQuestions()) |*question| {
-        if (question.reply) |*reply| {
-            if (reply.rcode != .no_error) continue;
-            replies[count] = reply.addresses();
-            count += 1;
-        } else {
-            self.err = self.server_err;
-        }
+        if (question.reply == null) self.err = self.server_err;
     }
-
-    var answer: Answer = .{ .op = self.op };
-    var name_buf: [max_text_len]u8 = undefined;
-    var canonical_name: ?[]const u8 = null;
-    // Alternates between the families, IPv6 first (RFC 6724), so that both are
-    // there even if not everything fits.
-    var turn: usize = 0;
-    while (nextRecord(replies[0..count], &turn)) |found| {
-        if (canonical_name == null) canonical_name = canonicalName(self, found, &name_buf);
-        const data = found.record.data;
-        const addr: zio_net.IpAddress = switch (found.qtype) {
-            .a => .initIp4(data[0..4].*, self.op.port),
-            .aaaa => .initIp6(data[0..16].*, self.op.port, 0, 0),
-        };
-        if (!answer.add(addr)) break;
-    }
-    if (canonical_name) |name| return finish(loop, self, answer.result(name));
+    if (dnsAnswer(self, loop.allocator)) |answer| {
+        if (answer) |result| return finish(loop, self, result);
+    } else |err| return finish(loop, self, err);
     askNextName(loop, self);
 }
 
-const Found = struct { msg: []const u8, qtype: message.QType, record: message.AddressIterator.Record };
+/// The addresses in the replies about the current name. Null if there are none.
+fn dnsAnswer(self: *Internal, allocator: std.mem.Allocator) error{SystemResources}!?NetLookup.Result {
+    var answer: Answer = .{ .op = self.op, .allocator = allocator };
+    defer answer.deinit();
+    var name_buf: [max_text_len]u8 = undefined;
+    var canonical_name: []const u8 = undefined;
 
-fn nextRecord(replies: []message.AddressIterator, turn: *usize) ?Found {
-    for (0..replies.len) |_| {
-        const it = &replies[turn.* % replies.len];
-        turn.* += 1;
-        // Only replies that `isWellFormed` get here.
-        const record = (it.next() catch unreachable) orelse continue;
-        return .{ .msg = it.msg, .qtype = it.qtype, .record = record };
+    for (self.activeQuestions()) |*question| {
+        const reply = &(question.reply orelse continue);
+        if (reply.rcode != .no_error) continue;
+        var it = reply.addresses();
+        // Only replies that `isWellFormed` settle a question.
+        while (it.next() catch unreachable) |record| {
+            if (answer.isEmpty()) canonical_name = canonicalName(self, reply.msg, record.name_pos, &name_buf);
+            try answer.add(switch (reply.qtype) {
+                .a => .initIp4(record.data[0..4].*, self.op.port),
+                .aaaa => .initIp6(record.data[0..16].*, self.op.port, 0, 0),
+            });
+        }
     }
-    return null;
+    return if (answer.isEmpty()) null else answer.result(canonical_name);
 }
 
 /// The name that owns the address, unless the server sent something that is
 /// not a host name.
-fn canonicalName(self: *Internal, found: Found, buf: *[max_text_len]u8) []const u8 {
-    const name = message.decodeName(found.msg, found.record.name_pos, buf) catch return self.op.name;
+fn canonicalName(self: *Internal, msg: []const u8, name_pos: usize, buf: *[max_text_len]u8) []const u8 {
+    const name = message.decodeName(msg, name_pos, buf) catch return self.op.name;
     zio_net.HostName.validate(name) catch return self.op.name;
     return name;
 }
