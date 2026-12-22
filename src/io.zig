@@ -49,7 +49,6 @@ const os_process = @import("os/process.zig");
 const os_thread = @import("os/thread.zig");
 const process_impl = @import("process.zig");
 const zio_net = @import("net.zig");
-const zio_dns = @import("dns/root.zig");
 const fillBuf = @import("utils/writer.zig").fillBuf;
 const probePollable = @import("ev/backends/common.zig").probePollable;
 const MemoryPool = @import("utils/memory_pool.zig").MemoryPool;
@@ -3207,9 +3206,9 @@ fn netLookupImpl(
 
     // Sized for the largest answer the resolver can return: both families
     // plus one canonical-name entry.
-    var storage: [2 * zio_dns.max_addrs_per_family + 1]zio_dns.LookupResult = undefined;
-    const count = zio_dns.lookup(&storage, .{
-        .name = host_name.bytes,
+    var storage: [2 * zio_net.HostName.max_addrs_per_family + 1]zio_net.HostName.LookupResult = undefined;
+    const host: zio_net.HostName = .{ .bytes = host_name.bytes };
+    const count = host.lookup(&storage, .{
         .port = options.port,
         .family = if (options.family) |f| switch (f) {
             .ip4 => .ipv4,
@@ -3235,7 +3234,7 @@ fn netLookupImpl(
     };
 }
 
-fn dnsLookupErrToStdErr(err: zio_dns.LookupError) Io.net.HostName.LookupError {
+fn dnsLookupErrToStdErr(err: zio_net.HostName.LookupError) Io.net.HostName.LookupError {
     return switch (err) {
         error.UnknownHostName => error.UnknownHostName,
         error.NameServerFailure, error.TemporaryNameServerFailure => error.NameServerFailure,

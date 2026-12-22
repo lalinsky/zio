@@ -37,8 +37,6 @@ const finishTask = @import("task.zig").finishTask;
 const spawnBlockingTask = @import("blocking_task.zig").spawnBlockingTask;
 const Group = @import("group.zig").Group;
 
-const dns = @import("dns/root.zig");
-
 const select = @import("select.zig");
 const common = @import("common.zig");
 const Waiter = common.Waiter;
