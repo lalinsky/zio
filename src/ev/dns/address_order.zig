@@ -35,13 +35,12 @@ pub const Candidate = struct {
 /// Addresses that are taken to share a route, so that one stands for all.
 const Group = enum {
     ip4_public,
-    ip4_private,
     ip4_loopback,
     ip6_public,
-    ip6_private,
     ip6_loopback,
 
-    /// Null for the unusual ones, which are always looked at one by one.
+    /// Null for those that are always looked at one by one: the unusual ones,
+    /// and private ones, where a VPN may lead to one network but not another.
     fn of(dest: *const Traits) ?Group {
         const ip = &dest.ip;
         if (isIp4(ip.*)) {
@@ -51,15 +50,11 @@ const Group = enum {
                 (ip[12] == 172 and ip[13] & 0xf0 == 16) or
                 (ip[12] == 192 and ip[13] == 168) or
                 (ip[12] == 100 and ip[13] & 0xc0 == 64); // carrier NAT, also used by overlay networks
-            return if (private) .ip4_private else .ip4_public;
+            return if (private) null else .ip4_public;
         }
         if (dest.policy.label == 0) return .ip6_loopback;
         if (dest.scope != scope_global) return null;
-        return switch (dest.policy.label) {
-            1 => .ip6_public,
-            13 => .ip6_private,
-            else => null,
-        };
+        return if (dest.policy.label == 1) .ip6_public else null;
     }
 };
 
@@ -112,7 +107,15 @@ fn sortWithSources(candidates: []Candidate) void {
 fn findSource(addr: *const Address) ?Traits {
     const fd = net.socket(.fromPosix(addr.any.family), .dgram, .ip, .{ .nonblocking = true }) catch return null;
     defer net.close(fd);
-    net.connect(fd, &addr.any, dns.addressLen(addr)) catch return null;
+    // Lookups may have no port, and the BSDs do not connect to port 0. Any other
+    // port will do.
+    var dest = addr.*;
+    switch (dest.any.family) {
+        net.AF.INET => dest.in.port = std.mem.nativeToBig(u16, 9),
+        net.AF.INET6 => dest.in6.port = std.mem.nativeToBig(u16, 9),
+        else => unreachable,
+    }
+    net.connect(fd, &dest.any, dns.addressLen(&dest)) catch return null;
     var source: Address = undefined;
     var len: net.socklen_t = @sizeOf(Address);
     net.getsockname(fd, &source.any, &len) catch return null;
@@ -323,14 +326,14 @@ test "address order: groups" {
     const cases = [_]struct { []const u8, ?Group }{
         .{ "93.184.216.34", .ip4_public },
         .{ "172.15.0.1", .ip4_public },
-        .{ "10.0.0.1", .ip4_private },
-        .{ "172.31.0.1", .ip4_private },
-        .{ "192.168.1.1", .ip4_private },
-        .{ "100.64.0.1", .ip4_private },
+        .{ "10.0.0.1", null },
+        .{ "172.31.0.1", null },
+        .{ "192.168.1.1", null },
+        .{ "100.64.0.1", null },
         .{ "127.0.0.2", .ip4_loopback },
         .{ "169.254.0.1", null },
         .{ "2606:2800::1", .ip6_public },
-        .{ "fd00::1", .ip6_private },
+        .{ "fd00::1", null },
         .{ "::1", .ip6_loopback },
         .{ "fe80::1", null },
         .{ "2002::1", null },
