@@ -27,7 +27,10 @@ test {
     _ = @import("test/net_lookup.zig");
     _ = @import("dns/message.zig");
     _ = @import("dns/names.zig");
-    if (dns.resolver_supported) _ = @import("dns/UdpExchange.zig");
+    if (dns.resolver_supported) {
+        _ = @import("dns/UdpExchange.zig");
+        _ = @import("dns/TcpExchange.zig");
+    }
     _ = @import("test/file_read_all.zig");
     _ = @import("test/stream_server.zig");
     _ = @import("test/poll_server.zig");

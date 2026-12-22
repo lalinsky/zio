@@ -11,7 +11,7 @@ pub const max_udp_size = 1232;
 /// The longest encoded name, including the root label.
 const max_encoded_name_len = 255;
 
-const header_len = 12;
+pub const header_len = 12;
 /// QTYPE and QCLASS.
 const question_tail_len = 4;
 /// An OPT record without options.

@@ -179,6 +179,14 @@ pub fn familyHint(family: ?NetLookup.Family) i32 {
     } else net.AF.UNSPEC;
 }
 
+pub fn addressLen(addr: *const NetLookup.Address) net.socklen_t {
+    return switch (addr.any.family) {
+        net.AF.INET => @sizeOf(net.sockaddr.in),
+        net.AF.INET6 => @sizeOf(net.sockaddr.in6),
+        else => unreachable,
+    };
+}
+
 /// Appends one resolver address to the result, skipping families other than
 /// IPv4 and IPv6. Returns false once `addrs` is full.
 pub fn appendAddress(op: *NetLookup, count: *usize, addr: *const net.sockaddr, len: usize) bool {

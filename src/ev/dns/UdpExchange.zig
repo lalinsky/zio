@@ -148,12 +148,7 @@ fn onOpened(loop: *Loop, child: *Completion) void {
     // Has the kernel drop datagrams from anyone else, and report a server
     // that is not listening right away.
     const server = self.options.server;
-    const server_len: net.socklen_t = switch (server.any.family) {
-        net.AF.INET => @sizeOf(net.sockaddr.in),
-        net.AF.INET6 => @sizeOf(net.sockaddr.in6),
-        else => unreachable,
-    };
-    self.stage = .{ .connect = .init(self.handle, &server.any, server_len) };
+    self.stage = .{ .connect = .init(self.handle, &server.any, dns.addressLen(server)) };
     self.addChild(loop, &self.stage.connect.c, onConnected);
 }
 
