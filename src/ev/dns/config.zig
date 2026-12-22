@@ -16,7 +16,6 @@
 const std = @import("std");
 const completion_mod = @import("../completion.zig");
 const Completion = completion_mod.Completion;
-const FileStat = completion_mod.FileStat;
 const FileReadAll = completion_mod.FileReadAll;
 const Loop = @import("../loop.zig").Loop;
 const fs = @import("../../os/fs.zig");
@@ -122,27 +121,16 @@ fn Source(comptime T: type) type {
     return struct {
         path: []const u8,
         current: ?*Parsed(T) = null,
-        /// Identifies the version of the file in `current`. Null when that is
-        /// not from the file but the fallback.
-        stamp: ?Stamp = null,
+        /// The file `current` was parsed from. Null when that is the fallback.
+        stat: ?fs.FileStatInfo = null,
 
-        pub fn install(self: *@This(), file: *Parsed(T), stamp: ?Stamp) void {
+        pub fn install(self: *@This(), file: *Parsed(T), stat: ?fs.FileStatInfo) void {
             if (self.current) |old| old.release();
             self.current = file;
-            self.stamp = stamp;
+            self.stat = stat;
         }
     };
 }
-
-const Stamp = struct {
-    inode: fs.ino_t,
-    size: u64,
-    mtime: i96,
-
-    fn init(info: fs.FileStatInfo) Stamp {
-        return .{ .inode = info.inode, .size = info.size, .mtime = info.mtime };
-    }
-};
 
 pub fn parse(comptime T: type, allocator: std.mem.Allocator, data: []const u8) !*Parsed(T) {
     var reader: std.Io.Reader = .fixed(data);
@@ -228,79 +216,53 @@ fn FileLoad(comptime T: type) type {
 
         parent: *ConfigLoad,
         source: *Source(T),
-        step: union(enum) {
-            stat: FileStat,
-            read: FileReadAll,
-            done,
-        },
+        op: FileReadAll,
+        done: bool,
 
         fn start(self: *Self, loop: *Loop, parent: *ConfigLoad, source: *Source(T)) void {
-            self.parent = parent;
-            self.source = source;
-            // Without a version to compare, go straight to reading.
-            if (source.stamp == null) return self.read(loop);
-            self.step = .{ .stat = .init(fs.cwd(), source.path, .{}) };
-            self.addChild(loop, &self.step.stat.c, onStat);
+            self.* = .{
+                .parent = parent,
+                .source = source,
+                .op = .init(.{
+                    .dir = fs.cwd(),
+                    .path = source.path,
+                    .allocator = loop.allocator,
+                    .limit = .limited(max_file_size),
+                    .known_stat = source.stat,
+                }),
+                .done = false,
+            };
+            self.op.c.userdata = self;
+            self.op.c.callback = onRead;
+            loop.addInternal(&self.op.c);
         }
 
         fn cancel(self: *Self, loop: *Loop) void {
-            switch (self.step) {
-                .done => {},
-                inline else => |*op| loop.cancel(&op.c),
-            }
-        }
-
-        fn addChild(self: *Self, loop: *Loop, child: *Completion, callback: *const Completion.CallbackFn) void {
-            child.userdata = self;
-            child.callback = callback;
-            loop.addInternal(child);
-        }
-
-        fn fromChild(loop: *Loop, child: *Completion) *Self {
-            std.debug.assert(child.getLoop() == loop);
-            return @ptrCast(@alignCast(child.userdata.?));
-        }
-
-        fn onStat(loop: *Loop, child: *Completion) void {
-            const self = fromChild(loop, child);
-            const info = self.step.stat.getResult() catch |err| {
-                self.keepOrFallBack(loop, err);
-                return self.done(loop);
-            };
-            if (self.parent.canceled or std.meta.eql(self.source.stamp, Stamp.init(info))) return self.done(loop);
-            self.read(loop);
-        }
-
-        fn read(self: *Self, loop: *Loop) void {
-            self.step = .{ .read = .init(.{
-                .dir = fs.cwd(),
-                .path = self.source.path,
-                .allocator = loop.allocator,
-                .limit = .limited(max_file_size),
-            }) };
-            self.addChild(loop, &self.step.read.c, onRead);
+            if (!self.done) loop.cancel(&self.op.c);
         }
 
         fn onRead(loop: *Loop, child: *Completion) void {
-            const self = fromChild(loop, child);
-            if (self.step.read.getResult()) |result| {
+            std.debug.assert(child.getLoop() == loop);
+            const self: *Self = @ptrCast(@alignCast(child.userdata.?));
+            if (self.op.getResult()) |result| {
                 defer loop.allocator.free(result.data);
                 if (parse(T, loop.allocator, result.data)) |file| {
-                    self.source.install(file, .init(result.stat));
+                    self.source.install(file, result.stat);
                 } else |err| {
                     self.keepOrFallBack(loop, err);
                 }
             } else |err| {
                 self.keepOrFallBack(loop, err);
             }
-            self.done(loop);
+            self.done = true;
+            self.parent.fileDone(loop);
         }
 
         /// Deals with a file there is no new version of.
         fn keepOrFallBack(self: *Self, loop: *Loop, err: anyerror) void {
             const source = self.source;
             switch (err) {
-                error.Canceled => return,
+                error.Canceled, error.NotModified => return,
                 // Nothing for us to read, and that may well be on purpose.
                 error.FileNotFound,
                 error.NotDir,
@@ -308,7 +270,7 @@ fn FileLoad(comptime T: type) type {
                 error.SymLinkLoop,
                 error.AccessDenied,
                 error.PermissionDenied,
-                => if (source.current != null and source.stamp == null) return,
+                => if (source.current != null and source.stat == null) return,
                 else => {
                     log.warn("dns: failed to load {s}: {}", .{ source.path, err });
                     if (source.current != null) return;
@@ -319,11 +281,6 @@ fn FileLoad(comptime T: type) type {
                 return;
             };
             source.install(file, null);
-        }
-
-        fn done(self: *Self, loop: *Loop) void {
-            self.step = .done;
-            self.parent.fileDone(loop);
         }
     };
 }
