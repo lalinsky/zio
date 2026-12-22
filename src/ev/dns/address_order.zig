@@ -13,24 +13,90 @@
 
 const std = @import("std");
 const net = @import("../../os/net.zig");
+const Duration = @import("../../time.zig").Duration;
+const Timestamp = @import("../../time.zig").Timestamp;
 const dns = @import("root.zig");
 const Address = dns.NetLookup.Address;
 
-pub const Candidate = struct {
-    addr: Address,
-    source: ?Traits = null,
+/// How long the kernel's answers are used. After a change of routes the order
+/// is off for that long, but the addresses are not.
+const max_age: Duration = .fromSeconds(5);
 
-    /// Asks the kernel for the route, which sends nothing.
-    fn findSource(self: *Candidate) void {
-        self.source = if (sourceAddress(&self.addr)) |source| .init(toIp6(&source)) else null;
+pub const Candidate = struct {
+    dest: Traits,
+    source: ?Traits = null,
+    addr: Address,
+
+    pub fn init(addr: Address) Candidate {
+        return .{ .addr = addr, .dest = .init(toIp6(&addr)) };
+    }
+};
+
+/// Addresses that are taken to share a route, so that one stands for all.
+const Group = enum {
+    ip4_public,
+    ip4_private,
+    ip4_loopback,
+    ip6_public,
+    ip6_private,
+    ip6_loopback,
+
+    /// Null for the unusual ones, which are always looked at one by one.
+    fn of(dest: *const Traits) ?Group {
+        const ip = &dest.ip;
+        if (isIp4(ip.*)) {
+            if (ip[12] == 127) return .ip4_loopback;
+            if (dest.scope != scope_global) return null;
+            const private = ip[12] == 10 or
+                (ip[12] == 172 and ip[13] & 0xf0 == 16) or
+                (ip[12] == 192 and ip[13] == 168) or
+                (ip[12] == 100 and ip[13] & 0xc0 == 64); // carrier NAT, also used by overlay networks
+            return if (private) .ip4_private else .ip4_public;
+        }
+        if (dest.policy.label == 0) return .ip6_loopback;
+        if (dest.scope != scope_global) return null;
+        return switch (dest.policy.label) {
+            1 => .ip6_public,
+            13 => .ip6_private,
+            else => null,
+        };
+    }
+};
+
+/// What the kernel said about each group. Kept by the loop, because asking for
+/// every address would double the cost of a lookup.
+pub const Routes = struct {
+    known: std.EnumArray(Group, ?Route) = .initFill(null),
+
+    const Route = struct { source: ?Traits, expires: Timestamp };
+
+    fn sourceFor(self: *Routes, now: Timestamp, candidate: *const Candidate) ?Traits {
+        const group = Group.of(&candidate.dest) orelse return findSource(&candidate.addr);
+        const slot = self.known.getPtr(group);
+        if (slot.*) |route| {
+            if (now.value < route.expires.value) return route.source;
+        }
+        const source = findSource(&candidate.addr);
+        slot.* = .{ .source = source, .expires = now.addDuration(max_age) };
+        return source;
     }
 };
 
 /// Sorts by preference. Candidates that are equally good keep their order.
-pub fn sort(candidates: []Candidate) void {
-    if (candidates.len < 2) return;
-    for (candidates) |*candidate| candidate.findSource();
+pub fn sort(routes: *Routes, now: Timestamp, candidates: []Candidate) void {
+    if (allEqual(candidates)) return;
+    for (candidates) |*candidate| candidate.source = routes.sourceFor(now, candidate);
     sortWithSources(candidates);
+}
+
+/// Whether no source can make a difference. For IPv6, rule 9 always might.
+fn allEqual(candidates: []const Candidate) bool {
+    if (candidates.len < 2) return true;
+    const group = Group.of(&candidates[0].dest) orelse return false;
+    for (candidates) |*candidate| {
+        if (!isIp4(candidate.dest.ip) or Group.of(&candidate.dest) != group) return false;
+    }
+    return true;
 }
 
 fn sortWithSources(candidates: []Candidate) void {
@@ -42,23 +108,23 @@ fn sortWithSources(candidates: []Candidate) void {
 }
 
 /// The local address that connections to `addr` would come from. Null if it
-/// cannot be reached.
-fn sourceAddress(addr: *const Address) ?Address {
+/// cannot be reached. Asks the kernel, which sends nothing.
+fn findSource(addr: *const Address) ?Traits {
     const fd = net.socket(.fromPosix(addr.any.family), .dgram, .ip, .{ .nonblocking = true }) catch return null;
     defer net.close(fd);
     net.connect(fd, &addr.any, dns.addressLen(addr)) catch return null;
     var source: Address = undefined;
     var len: net.socklen_t = @sizeOf(Address);
     net.getsockname(fd, &source.any, &len) catch return null;
-    return source;
+    return .init(toIp6(&source));
 }
 
 fn isBefore(a: *const Candidate, b: *const Candidate) bool {
     // Rule 1: avoid unusable destinations.
     const source_a = a.source orelse return false;
     const source_b = b.source orelse return true;
-    const dest_a: Traits = .init(toIp6(&a.addr));
-    const dest_b: Traits = .init(toIp6(&b.addr));
+    const dest_a = &a.dest;
+    const dest_b = &b.dest;
 
     // Rule 2: prefer matching scope.
     const scope_a = dest_a.scope == source_a.scope;
@@ -190,7 +256,7 @@ fn expectOrder(pairs: []const [2][]const u8, any_start: bool) !void {
         if (reversed and !any_start) continue;
         for (pairs, 0..) |pair, i| {
             const slot = &candidates[if (reversed) pairs.len - 1 - i else i];
-            slot.* = .{ .addr = try testAddress(pair[0]) };
+            slot.* = .init(try testAddress(pair[0]));
             if (pair[1].len > 0) slot.source = .init(toIp6(&try testAddress(pair[1])));
         }
         sortWithSources(candidates[0..pairs.len]);
@@ -253,7 +319,45 @@ test "address order: common prefix" {
     try std.testing.expectEqual(15, commonPrefixLen(toIp6(&try testAddress("fe81::1")), toIp6(&try testAddress("fe80::2"))));
 }
 
-test "address order: the source of a connection to this machine" {
-    const source = sourceAddress(&try testAddress("127.0.0.1")).?;
-    try std.testing.expectEqual(toIp6(&try testAddress("127.0.0.1")), toIp6(&source));
+test "address order: groups" {
+    const cases = [_]struct { []const u8, ?Group }{
+        .{ "93.184.216.34", .ip4_public },
+        .{ "172.15.0.1", .ip4_public },
+        .{ "10.0.0.1", .ip4_private },
+        .{ "172.31.0.1", .ip4_private },
+        .{ "192.168.1.1", .ip4_private },
+        .{ "100.64.0.1", .ip4_private },
+        .{ "127.0.0.2", .ip4_loopback },
+        .{ "169.254.0.1", null },
+        .{ "2606:2800::1", .ip6_public },
+        .{ "fd00::1", .ip6_private },
+        .{ "::1", .ip6_loopback },
+        .{ "fe80::1", null },
+        .{ "2002::1", null },
+    };
+    for (cases) |case| {
+        const candidate: Candidate = .init(try testAddress(case[0]));
+        try std.testing.expectEqual(case[1], Group.of(&candidate.dest));
+    }
+}
+
+test "address order: routes are asked for once per group, until they expire" {
+    var routes: Routes = .{};
+    var now: Timestamp = .fromSeconds(100);
+    // Made up, to tell it from an answer of the kernel.
+    const source: Traits = .init(toIp6(&try testAddress("192.0.2.1")));
+    routes.known.set(.ip4_loopback, .{ .source = source, .expires = .fromSeconds(105) });
+    const loopback: Candidate = .init(try testAddress("127.0.0.1"));
+    try std.testing.expectEqual(source.ip, routes.sourceFor(now, &loopback).?.ip);
+    now = .fromSeconds(105);
+    try std.testing.expectEqual(loopback.dest.ip, routes.sourceFor(now, &loopback).?.ip);
+    try std.testing.expectEqual(110, routes.known.get(.ip4_loopback).?.expires.toSeconds());
+}
+
+test "address order: IPv4 addresses of one group need no routes" {
+    var routes: Routes = .{};
+    var candidates = [_]Candidate{ .init(try testAddress("93.184.0.2")), .init(try testAddress("93.184.0.1")) };
+    sort(&routes, .zero, &candidates);
+    try std.testing.expectEqual(null, routes.known.get(.ip4_public));
+    try std.testing.expectEqual(toIp6(&try testAddress("93.184.0.2")), candidates[0].dest.ip);
 }

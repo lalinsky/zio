@@ -25,6 +25,7 @@ const Duration = @import("../../time.zig").Duration;
 const Timestamp = @import("../../time.zig").Timestamp;
 const Hosts = @import("../../dns/resolver/hosts.zig").Hosts;
 const ResolvConf = @import("../../dns/resolver/resolvconf.zig").ResolvConf;
+const address_order = @import("address_order.zig");
 const dns = @import("root.zig");
 
 const check_interval: Duration = .fromSeconds(5);
@@ -38,6 +39,8 @@ pub const Config = struct {
     next_check: Timestamp = .zero,
     /// For `options rotate`.
     rotation: usize = 0,
+    /// Not from a file, but kept for the same reason.
+    routes: address_order.Routes = .{},
 
     /// Lookups that are still running keep their snapshots.
     pub fn deinit(self: *Config) void {

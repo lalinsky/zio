@@ -126,18 +126,18 @@ fn finish(loop: *Loop, self: *Internal, result: NetLookup.Error!NetLookup.Result
 /// best ones even if not everything fits its buffer.
 const Answer = struct {
     op: *NetLookup,
-    allocator: std.mem.Allocator,
+    loop: *Loop,
     candidates: std.ArrayList(address_order.Candidate) = .empty,
 
     fn deinit(self: *Answer) void {
-        self.candidates.deinit(self.allocator);
+        self.candidates.deinit(self.loop.allocator);
     }
 
     /// Leaves out addresses of a family that was not asked for.
     fn add(self: *Answer, addr: zio_net.IpAddress) error{SystemResources}!void {
         if (!wantsFamily(self.op, addr.getFamily())) return;
         const out: *const Address = @ptrCast(&addr);
-        self.candidates.append(self.allocator, .{ .addr = out.* }) catch return error.SystemResources;
+        self.candidates.append(self.loop.allocator, .init(out.*)) catch return error.SystemResources;
     }
 
     fn isEmpty(self: *const Answer) bool {
@@ -146,7 +146,7 @@ const Answer = struct {
 
     /// Hands the addresses to the caller, in the order to try them.
     fn result(self: *Answer, canonical_name: []const u8) NetLookup.Result {
-        address_order.sort(self.candidates.items);
+        address_order.sort(&self.loop.dns_config.routes, self.loop.now(), self.candidates.items);
         var count: usize = 0;
         for (self.candidates.items) |*candidate| {
             if (!dns.appendAddress(self.op, &count, &candidate.addr.any, dns.addressLen(&candidate.addr))) break;
@@ -185,7 +185,7 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
     const snapshot = loop.dns_config.snapshot();
     self.snapshot = snapshot;
 
-    if (localAnswer(op, loop.allocator, &snapshot.hosts.value)) |local| {
+    if (localAnswer(op, loop, &snapshot.hosts.value)) |local| {
         if (local) |result| return finish(loop, self, result);
     } else |err| return finish(loop, self, err);
 
@@ -197,8 +197,8 @@ fn lookupHosts(loop: *Loop, self: *Internal) void {
 }
 
 /// The answer to names that no server has to be asked about.
-fn localAnswer(op: *NetLookup, allocator: std.mem.Allocator, hosts: *const Hosts) error{SystemResources}!?NetLookup.Result {
-    var answer: Answer = .{ .op = op, .allocator = allocator };
+fn localAnswer(op: *NetLookup, loop: *Loop, hosts: *const Hosts) error{SystemResources}!?NetLookup.Result {
+    var answer: Answer = .{ .op = op, .loop = loop };
     defer answer.deinit();
 
     const bare = if (std.mem.endsWith(u8, op.name, ".")) op.name[0 .. op.name.len - 1] else op.name;
@@ -372,15 +372,15 @@ fn conclude(loop: *Loop, self: *Internal) void {
     for (self.activeQuestions()) |*question| {
         if (question.reply == null) self.err = self.server_err;
     }
-    if (dnsAnswer(self, loop.allocator)) |answer| {
+    if (dnsAnswer(self, loop)) |answer| {
         if (answer) |result| return finish(loop, self, result);
     } else |err| return finish(loop, self, err);
     askNextName(loop, self);
 }
 
 /// The addresses in the replies about the current name. Null if there are none.
-fn dnsAnswer(self: *Internal, allocator: std.mem.Allocator) error{SystemResources}!?NetLookup.Result {
-    var answer: Answer = .{ .op = self.op, .allocator = allocator };
+fn dnsAnswer(self: *Internal, loop: *Loop) error{SystemResources}!?NetLookup.Result {
+    var answer: Answer = .{ .op = self.op, .loop = loop };
     defer answer.deinit();
     var name_buf: [max_text_len]u8 = undefined;
     var canonical_name: []const u8 = undefined;

@@ -385,8 +385,9 @@ test "NetLookup resolver: the preferred addresses come first" {
     defer f.deinit();
     const all = try f.lookup("both.test", null);
     var candidates: [4]address_order.Candidate = undefined;
-    for (&candidates, f.addrs[0..all.count]) |*candidate, addr| candidate.* = .{ .addr = addr };
-    address_order.sort(&candidates);
+    for (&candidates, f.addrs[0..all.count]) |*candidate, addr| candidate.* = .init(addr);
+    var routes: address_order.Routes = .{};
+    address_order.sort(&routes, .zero, &candidates);
     for (&candidates, f.addrs[0..all.count]) |*candidate, *addr| {
         try std.testing.expectEqual(addr.any.family, candidate.addr.any.family);
     }
