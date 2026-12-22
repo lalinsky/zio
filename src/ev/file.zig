@@ -56,6 +56,10 @@ pub const FileReadAll = struct {
     /// Fails with `error.StreamTooLong` once the file holds more than this
     /// many bytes.
     limit: std.Io.Limit,
+    /// The `stat` of an earlier result. If the file is still the same one, with
+    /// the same size and modification time, it is not read and the operation
+    /// fails with `error.NotModified`.
+    known_stat: ?fs.FileStatInfo,
 
     pub const Result = struct {
         /// The file's contents, allocated with `allocator`.
@@ -65,13 +69,14 @@ pub const FileReadAll = struct {
         stat: fs.FileStatInfo,
     };
 
-    pub const Error = fs.FileOpenError || fs.FileReadError || error{ OutOfMemory, StreamTooLong } || Cancelable;
+    pub const Error = fs.FileOpenError || fs.FileReadError || error{ OutOfMemory, StreamTooLong, NotModified } || Cancelable;
 
     pub const Options = struct {
         dir: fs.fd_t,
         path: []const u8,
         allocator: std.mem.Allocator,
         limit: std.Io.Limit = .unlimited,
+        known_stat: ?fs.FileStatInfo = null,
     };
 
     pub fn init(options: Options) FileReadAll {
@@ -81,6 +86,7 @@ pub const FileReadAll = struct {
             .path = options.path,
             .allocator = options.allocator,
             .limit = options.limit,
+            .known_stat = options.known_stat,
         };
     }
 
@@ -207,6 +213,7 @@ fn readAll(op: *FileReadAll) FileReadAll.Error!FileReadAll.Result {
     const fd = try fs.openat(op.dir, op.path, .{});
     defer fs.close(fd) catch {};
     const info = fs.fstat(fd) catch |err| return statError(err);
+    if (isKnown(op, info)) return error.NotModified;
 
     var buffer: Buffer = try .init(op, info);
     errdefer buffer.deinit();
@@ -218,6 +225,12 @@ fn readAll(op: *FileReadAll) FileReadAll.Error!FileReadAll.Result {
         if (try buffer.advance(n)) break;
     }
     return .{ .data = try buffer.finish(), .stat = info };
+}
+
+/// Whether the caller already has this version of the file.
+fn isKnown(op: *const FileReadAll, info: fs.FileStatInfo) bool {
+    const known = op.known_stat orelse return false;
+    return info.inode == known.inode and info.size == known.size and info.mtime == known.mtime;
 }
 
 fn statError(err: fs.FileStatError) FileReadAll.Error {
@@ -270,6 +283,7 @@ fn onStat(loop: *Loop, child: *Completion) void {
     native.cancelable = null;
     native.stat = native.child.stat.getResult() catch |err| return closeWith(loop, op, statError(err));
     if (native.canceled) return closeWith(loop, op, error.Canceled);
+    if (isKnown(op, native.stat)) return closeWith(loop, op, error.NotModified);
     native.buffer = Buffer.init(op, native.stat) catch |err| return closeWith(loop, op, err);
     readNext(loop, op);
 }

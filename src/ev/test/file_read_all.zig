@@ -146,6 +146,50 @@ test "FileReadAll: a file that reports no size" {
     try std.testing.expect(std.mem.startsWith(u8, result.data, "Name:"));
 }
 
+test "FileReadAll: a file that was not modified is not read" {
+    var f: LoopFixture = undefined;
+    try f.init();
+    defer f.deinit();
+
+    const path = "test-read-all-known.txt";
+    const file = try TestFile.create(path, "first");
+    defer file.deinit();
+
+    var op = ev.FileReadAll.init(.{ .dir = os.fs.cwd(), .path = path, .allocator = std.testing.allocator });
+    try f.readAll(&op);
+    const first = try op.getResult();
+    defer std.testing.allocator.free(first.data);
+
+    // The allocator shows that nothing is read.
+    const options: ev.FileReadAll.Options = .{ .dir = os.fs.cwd(), .path = path, .allocator = std.testing.failing_allocator, .known_stat = first.stat };
+    op = .init(options);
+    try f.readAll(&op);
+    try std.testing.expectError(error.NotModified, op.getResult());
+    op = .init(options);
+    executeBlocking(&op.c);
+    try std.testing.expectError(error.NotModified, op.getResult());
+
+    // Any difference has the file read.
+    var others: [3]os.fs.FileStatInfo = @splat(first.stat);
+    others[0].inode +%= 1;
+    others[1].size += 1;
+    others[2].mtime -= 1;
+    for (others) |other| {
+        op = .init(.{ .dir = os.fs.cwd(), .path = path, .allocator = std.testing.allocator, .known_stat = other });
+        try f.readAll(&op);
+        const result = try op.getResult();
+        defer std.testing.allocator.free(result.data);
+        try std.testing.expectEqualStrings("first", result.data);
+    }
+
+    _ = try TestFile.create(path, "second version");
+    op = .init(.{ .dir = os.fs.cwd(), .path = path, .allocator = std.testing.allocator, .known_stat = first.stat });
+    try f.readAll(&op);
+    const second = try op.getResult();
+    defer std.testing.allocator.free(second.data);
+    try std.testing.expectEqualStrings("second version", second.data);
+}
+
 test "FileReadAll: errors" {
     var f: LoopFixture = undefined;
     try f.init();

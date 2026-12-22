@@ -282,7 +282,11 @@ pub const Dir = struct {
     pub fn readFileAlloc(self: Dir, path: []const u8, allocator: std.mem.Allocator, limit: std.Io.Limit) ReadFileAllocError![]u8 {
         var op = ev.FileReadAll.init(.{ .dir = self.fd, .path = path, .allocator = allocator, .limit = limit });
         try waitForIo(&op.c);
-        return (try op.getResult()).data;
+        const result = op.getResult() catch |err| return switch (err) {
+            error.NotModified => unreachable, // no `known_stat`
+            else => |e| e,
+        };
+        return result.data;
     }
 
     /// Read the whole file at `path` into `buffer`, returning the filled part.
@@ -295,6 +299,7 @@ pub const Dir = struct {
             // The limit stops the read before the buffer runs out, so this
             // only means the file does not fit.
             error.OutOfMemory => error.StreamTooLong,
+            error.NotModified => unreachable, // no `known_stat`
             else => |e| e,
         };
         // The data starts at the buffer, except for an empty file, which
