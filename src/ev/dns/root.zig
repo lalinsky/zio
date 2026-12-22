@@ -38,6 +38,15 @@ else if (builtin.os.tag.isDarwin() and backend.backend == .kqueue)
 else
     .thread_pool;
 
+/// Whether the pieces of our own resolver work on the backend. They connect UDP
+/// sockets, and touch their state without locks, so every child completion has
+/// to finish on the loop it was added to. IOCP does neither: `ConnectEx` is for
+/// stream sockets only, and any loop of a group can dequeue a completion.
+pub const resolver_supported = switch (backend.backend) {
+    .linux, .epoll, .io_uring, .kqueue, .poll => builtin.os.tag != .windows,
+    .iocp => false,
+};
+
 /// The longest name a lookup accepts, in bytes. Longer names cannot be
 /// encoded in a DNS message, so they fail with `UnknownHostName`.
 pub const max_name_len = 255;

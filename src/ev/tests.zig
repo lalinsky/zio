@@ -15,6 +15,7 @@ const FileReadStreaming = @import("completion.zig").FileReadStreaming;
 const FileWriteStreaming = @import("completion.zig").FileWriteStreaming;
 const ReadBuf = @import("buf.zig").ReadBuf;
 const WriteBuf = @import("buf.zig").WriteBuf;
+const dns = @import("dns/root.zig");
 const net = @import("../os/net.zig");
 const os_time = @import("../os/time.zig");
 const time = @import("../time.zig");
@@ -26,6 +27,7 @@ test {
     _ = @import("test/net_lookup.zig");
     _ = @import("dns/message.zig");
     _ = @import("dns/names.zig");
+    if (dns.resolver_supported) _ = @import("dns/UdpExchange.zig");
     _ = @import("test/file_read_all.zig");
     _ = @import("test/stream_server.zig");
     _ = @import("test/poll_server.zig");
