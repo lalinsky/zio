@@ -20,6 +20,7 @@ const NetSend = @import("completion.zig").NetSend;
 const NetSendFile = @import("completion.zig").NetSendFile;
 const NetLookup = @import("completion.zig").NetLookup;
 const dns = @import("dns/root.zig");
+const dns_config = @import("dns/config.zig");
 const file = @import("file.zig");
 const FileReadAll = @import("completion.zig").FileReadAll;
 const ReadBuf = @import("buf.zig").ReadBuf;
@@ -546,6 +547,9 @@ pub const Loop = struct {
     /// fire after a suspend/step. Unused once a backend arms them natively.
     wall_clock_cap: Duration = .fromSeconds(10),
 
+    /// The files our own DNS resolver works from. See `dns/config.zig`.
+    dns_config: if (dns.resolver_supported) dns_config.Config else void = if (dns.resolver_supported) .{} else {},
+
     /// Cross-thread cancel queue (lock-free MPSC)
     cancel_queue: std.atomic.Value(?*Completion) = std.atomic.Value(?*Completion).init(null),
 
@@ -562,6 +566,8 @@ pub const Loop = struct {
     const default_queue_size = 256;
 
     pub const Options = struct {
+        /// With a thread pool, has to be thread-safe: files the loop reads for
+        /// itself are read into memory from it on a pool thread.
         allocator: std.mem.Allocator = std.heap.page_allocator,
         thread_pool: ?*ThreadPool = null,
         loop_group: ?*LoopGroup = null,
@@ -625,6 +631,7 @@ pub const Loop = struct {
         // An external operation still running, or handed back but not yet
         // done waking the loop, will use the loop and its backend.
         while (self.state.external_pending.load(.acquire) != 0) os.thread.yield();
+        if (dns.resolver_supported) self.dns_config.deinit();
         self.backend.deinit();
         _ = self.loop_group.loops.fetchSub(1, .monotonic);
     }

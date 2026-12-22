@@ -30,6 +30,7 @@ test {
     if (dns.resolver_supported) {
         _ = @import("dns/UdpExchange.zig");
         _ = @import("dns/TcpExchange.zig");
+        _ = @import("dns/config.zig");
     }
     _ = @import("test/file_read_all.zig");
     _ = @import("test/stream_server.zig");
