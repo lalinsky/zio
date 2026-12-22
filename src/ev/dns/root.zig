@@ -40,8 +40,10 @@ else
 
 /// Whether the pieces of our own resolver work on the backend. They connect UDP
 /// sockets, and touch their state without locks, so every child completion has
-/// to finish on the loop it was added to. IOCP does neither: `ConnectEx` is for
-/// stream sockets only, and any loop of a group can dequeue a completion.
+/// to finish on the loop it was added to. With epoll and kqueue that holds for
+/// a socket only one loop ever uses, which theirs are. IOCP can do neither:
+/// `ConnectEx` is for stream sockets only, and any loop of a group can dequeue
+/// a completion.
 pub const resolver_supported = switch (backend.backend) {
     .linux, .epoll, .io_uring, .kqueue, .poll => builtin.os.tag != .windows,
     .iocp => false,

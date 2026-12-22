@@ -26,6 +26,7 @@ const Timer = completion_mod.Timer;
 const Loop = @import("../loop.zig").Loop;
 const ReadBuf = @import("../buf.zig").ReadBuf;
 const net = @import("../../os/net.zig");
+const os_time = @import("../../os/time.zig");
 const Duration = @import("../../time.zig").Duration;
 const Stopwatch = @import("../../time.zig").Stopwatch;
 const message = @import("message.zig");
@@ -39,17 +40,18 @@ pub const max_questions = 2;
 pub const Question = struct {
     query: message.Query,
     reply_buf: [message.max_udp_size]u8 = undefined,
-    /// Points into `reply_buf`. A question that already has a reply is not
-    /// asked again.
+    /// Points into `reply_buf`, so a question with a reply must not be moved.
+    /// It is not asked again.
     reply: ?message.Reply = null,
 };
 
 pub const Outcome = enum {
-    /// Every question has a reply.
+    /// Every question has a reply. The other outcomes may leave some with one.
     answered,
     timeout,
     /// The server cannot be reached.
     failed,
+    /// Canceled at any time before `on_done`, even if it was over by then.
     canceled,
 };
 
@@ -64,7 +66,7 @@ pub const Options = struct {
 };
 
 options: Options,
-/// Set once the exchange is over, while it is still cleaning up.
+/// Set once the exchange is over. Can still change during the cleanup.
 outcome: ?Outcome,
 handle: @FieldType(NetClose, "handle"),
 stage: Stage,
@@ -86,7 +88,8 @@ const Transfer = struct {
 
     slots: [max_questions]NetSendMmsg.Slot,
     recv_iov: [1]net.iovec,
-    recv_buf: [message.max_udp_size]u8,
+    /// One byte over what we ask for, to tell when a datagram was cut short.
+    recv_buf: [message.max_udp_size + 1]u8,
 };
 
 /// Starts the exchange. `getOutcome` is valid from `on_done`.
@@ -94,6 +97,7 @@ pub fn start(self: *UdpExchange, loop: *Loop, options: Options) void {
     if (!dns.resolver_supported) @compileError("the DNS resolver does not support this backend");
     std.debug.assert(options.questions.len <= max_questions);
     self.options = options;
+    std.debug.assert(!self.allAnswered());
     self.outcome = null;
     self.stage = .{ .open = .init(
         .fromPosix(options.server.any.family),
@@ -104,19 +108,15 @@ pub fn start(self: *UdpExchange, loop: *Loop, options: Options) void {
     self.addChild(loop, &self.stage.open.c, onOpened);
 }
 
-/// Ends the exchange early. Does nothing if it is over already.
+/// Ends the exchange early. Must not be called after `on_done`.
 pub fn cancel(self: *UdpExchange, loop: *Loop) void {
-    if (self.outcome != null) return;
+    const cleaning_up = self.outcome != null;
+    self.outcome = .canceled;
+    if (cleaning_up) return;
     switch (self.stage) {
-        .open => |*open| {
-            self.outcome = .canceled;
-            loop.cancel(&open.c);
-        },
-        .connect => |*connect| {
-            self.outcome = .canceled;
-            loop.cancel(&connect.c);
-        },
-        .transfer => self.endTransfer(loop, .canceled),
+        .open => |*open| loop.cancel(&open.c),
+        .connect => |*connect| loop.cancel(&connect.c),
+        .transfer => self.stopTransfer(loop),
         .close => unreachable, // only entered with an outcome
     }
 }
@@ -223,10 +223,13 @@ fn onTimeout(loop: *Loop, child: *Completion) void {
 fn takeReply(self: *UdpExchange, datagram: []const u8) void {
     for (self.options.questions) |*question| {
         if (question.reply != null) continue;
-        if (message.Reply.parse(datagram, &question.query) == null) continue;
-        const kept = question.reply_buf[0..datagram.len];
-        @memcpy(kept, datagram);
-        question.reply = message.Reply.parse(kept, &question.query);
+        var reply = message.Reply.parse(datagram, &question.query) orelse continue;
+        const kept = question.reply_buf[0..@min(datagram.len, message.max_udp_size)];
+        @memcpy(kept, datagram[0..kept.len]);
+        reply.msg = kept;
+        // The server ignored our limit, and the end of its reply is lost.
+        if (kept.len < datagram.len) reply.truncated = true;
+        question.reply = reply;
         return;
     }
 }
@@ -242,6 +245,10 @@ fn allAnswered(self: *const UdpExchange) bool {
 fn endTransfer(self: *UdpExchange, loop: *Loop, outcome: Outcome) void {
     if (self.outcome != null) return;
     self.outcome = outcome;
+    self.stopTransfer(loop);
+}
+
+fn stopTransfer(self: *UdpExchange, loop: *Loop) void {
     const transfer = &self.stage.transfer;
     // Has no effect on those that have finished.
     loop.cancel(&transfer.send.c);
@@ -252,7 +259,10 @@ fn endTransfer(self: *UdpExchange, loop: *Loop, outcome: Outcome) void {
 fn childDone(self: *UdpExchange, loop: *Loop) void {
     const transfer = &self.stage.transfer;
     transfer.running -= 1;
-    if (transfer.running == 0) self.close(loop);
+    if (transfer.running > 0) return;
+    // The last reply may have been received together with the timeout.
+    if (self.outcome != .canceled and self.allAnswered()) self.outcome = .answered;
+    self.close(loop);
 }
 
 fn close(self: *UdpExchange, loop: *Loop) void {
@@ -270,14 +280,17 @@ fn onClosed(loop: *Loop, child: *Completion) void {
 const NetRecvFrom = completion_mod.NetRecvFrom;
 const TestReply = message.TestReply;
 
-/// Owns an exchange with two questions, and a server on the same loop that
-/// acts once it has received both.
+/// Owns an exchange, and a server on the same loop that acts once it has
+/// received `question_count` queries.
 const Fixture = struct {
     loop: Loop,
     behavior: Behavior,
     exchange: UdpExchange,
     questions: [2]Question,
+    question_count: usize,
     done_count: usize,
+    /// How many times `onDone` starts the exchange again.
+    restarts: usize,
 
     server: net.fd_t,
     address: Address,
@@ -289,13 +302,16 @@ const Fixture = struct {
     replies: [2]TestReply,
     received: usize,
 
-    const Behavior = enum { answer, answer_swapped, junk_first, answer_one, cancel };
+    const late_by: Duration = .fromMilliseconds(300);
+    const Behavior = enum { answer, answer_swapped, answer_late, junk_first, answer_one, oversized, cancel };
 
     fn init(self: *Fixture, behavior: Behavior) !void {
         try self.loop.init(.{});
         errdefer self.loop.deinit();
         self.behavior = behavior;
+        self.question_count = 2;
         self.done_count = 0;
+        self.restarts = 0;
         self.received = 0;
 
         self.server = try net.socket(.ipv4, .dgram, .ip, .{ .nonblocking = true });
@@ -323,7 +339,7 @@ const Fixture = struct {
     fn startExchange(self: *Fixture, timeout: Duration) void {
         self.exchange.start(&self.loop, .{
             .server = &self.address,
-            .questions = &self.questions,
+            .questions = self.questions[0..self.question_count],
             .timeout = timeout,
             .userdata = self,
             .on_done = onDone,
@@ -341,7 +357,14 @@ const Fixture = struct {
     fn onDone(loop: *Loop, exchange: *UdpExchange) void {
         const self: *Fixture = @ptrCast(@alignCast(exchange.options.userdata.?));
         self.done_count += 1;
-        if (self.received < 2) loop.cancel(&self.recv.c);
+        if (self.received < self.question_count) loop.cancel(&self.recv.c);
+        if (self.restarts > 0) {
+            self.restarts -= 1;
+            self.received = 0;
+            for (&self.questions) |*question| question.reply = null;
+            self.receive();
+            self.startExchange(.fromSeconds(10));
+        }
     }
 
     fn receive(self: *Fixture) void {
@@ -357,15 +380,20 @@ const Fixture = struct {
         const len = self.recv.getResult() catch return;
         self.replies[self.received] = .init(self.recv_buf[0..len], .{});
         self.received += 1;
-        if (self.received < 2) return self.receive();
+        if (self.received < self.question_count) return self.receive();
 
         switch (self.behavior) {
-            .answer => for (&self.replies) |*reply| self.send(reply.bytes()),
+            .answer => for (self.replies[0..self.question_count]) |*reply| self.send(reply.bytes()),
+            .answer_late => {
+                self.send(self.replies[0].bytes());
+                os_time.sleep(late_by);
+            },
             .answer_swapped => {
                 self.send(self.replies[1].bytes());
                 self.send(self.replies[0].bytes());
             },
             .junk_first => {
+                self.send("");
                 self.send("junk");
                 var wrong_id = self.replies[0];
                 wrong_id.buf[0] ^= 0xff;
@@ -373,6 +401,12 @@ const Fixture = struct {
                 for (&self.replies) |*reply| self.send(reply.bytes());
             },
             .answer_one => self.send(self.replies[0].bytes()),
+            .oversized => {
+                var data: [message.max_udp_size + 100]u8 = @splat(0);
+                const reply = self.replies[0].bytes();
+                @memcpy(data[0..reply.len], reply);
+                self.send(&data);
+            },
             .cancel => {
                 self.exchange.cancel(loop);
                 self.exchange.cancel(loop);
@@ -406,7 +440,7 @@ test "UdpExchange: a timeout keeps the replies that came" {
     try f.init(.answer_one);
     defer f.deinit();
 
-    try std.testing.expectEqual(.timeout, try f.run(.fromMilliseconds(50)));
+    try std.testing.expectEqual(.timeout, try f.run(.fromMilliseconds(200)));
     const answered = @as(usize, @intFromBool(f.questions[0].reply != null)) + @intFromBool(f.questions[1].reply != null);
     try std.testing.expectEqual(1, answered);
 }
@@ -421,8 +455,58 @@ test "UdpExchange: only the open questions are asked, and it can be started agai
     f.received = 0;
     f.done_count = 0;
     // The server waits for a second query, which must not come.
-    try std.testing.expectEqual(.timeout, try f.run(.fromMilliseconds(50)));
+    try std.testing.expectEqual(.timeout, try f.run(.fromMilliseconds(200)));
     try std.testing.expectEqual(1, f.received);
+}
+
+test "UdpExchange: a reply that is waiting when the timeout passes counts" {
+    var f: Fixture = undefined;
+    try f.init(.answer_late);
+    defer f.deinit();
+    f.question_count = 1;
+    try std.testing.expectEqual(.answered, try f.run(.fromMilliseconds(200)));
+}
+
+test "UdpExchange: a reply over the size limit is truncated" {
+    var f: Fixture = undefined;
+    try f.init(.oversized);
+    defer f.deinit();
+    f.question_count = 1;
+    try std.testing.expectEqual(.answered, try f.run(.fromSeconds(10)));
+    try std.testing.expect(f.questions[0].reply.?.truncated);
+    try std.testing.expectEqual(message.max_udp_size, f.questions[0].reply.?.msg.len);
+}
+
+test "UdpExchange: started again from on_done" {
+    var f: Fixture = undefined;
+    try f.init(.answer);
+    defer f.deinit();
+    f.restarts = 2;
+    f.receive();
+    f.startExchange(.fromSeconds(10));
+    try f.loop.run();
+    try std.testing.expectEqual(3, f.done_count);
+    try std.testing.expectEqual(.answered, f.exchange.getOutcome());
+}
+
+test "UdpExchange: canceled at every point" {
+    var polls: usize = 0;
+    while (true) : (polls += 1) {
+        var f: Fixture = undefined;
+        try f.init(.answer);
+        defer f.deinit();
+        f.receive();
+        f.startExchange(.fromSeconds(10));
+        for (0..polls) |_| {
+            if (f.done_count == 0) try f.loop.poll(.max);
+        }
+        if (f.done_count > 0) break;
+        f.exchange.cancel(&f.loop);
+        try f.loop.run();
+        try std.testing.expectEqual(1, f.done_count);
+        try std.testing.expectEqual(.canceled, f.exchange.getOutcome());
+    }
+    try std.testing.expect(polls > 1);
 }
 
 test "UdpExchange: canceled while waiting for replies" {

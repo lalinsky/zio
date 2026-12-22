@@ -43,6 +43,7 @@ pub const NameIterator = struct {
             }
             const domain = self.search[if (self.as_is_first) step - 1 else step];
             const bare = if (std.mem.endsWith(u8, domain, ".")) domain[0 .. domain.len - 1] else domain;
+            if (bare.len == 0) continue; // the root: the name as it is
             return std.fmt.bufPrint(buf, "{s}.{s}", .{ self.name, bare }) catch continue;
         }
         return null;
@@ -64,6 +65,7 @@ test "NameIterator" {
     try expectNames(&.{ "host", "host.a.test", "host.b.test" }, "host", search, 0);
     try expectNames(&.{"host"}, "host.", search, 1);
     try expectNames(&.{"host"}, "host", &.{}, 1);
+    try expectNames(&.{ "host.a.test", "host" }, "host", &.{ ".", "a.test" }, 1);
 }
 
 test "NameIterator: names too long for DNS are left out" {

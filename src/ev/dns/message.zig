@@ -226,7 +226,8 @@ fn skipName(msg: []const u8, start: usize) error{InvalidMessage}!usize {
     return error.InvalidMessage;
 }
 
-/// Decodes the name at `start` into `out` as text without the root dot.
+/// Decodes the name at `start` into `out` as text without the root dot. The
+/// labels are whatever the server sent, dots and control bytes included.
 pub fn decodeName(msg: []const u8, start: usize, out: []u8) error{ InvalidMessage, NameTooLong }![]u8 {
     var pos = start;
     // A pointer may only go back, which also rules out loops.
@@ -341,6 +342,22 @@ test "Reply: addresses" {
     try std.testing.expectEqualStrings("example.com", try decodeName(reply.msg, first.name_pos, &name_buf));
     try std.testing.expectEqualSlices(u8, &.{ 10, 0, 0, 2 }, (try it.next()).?.data);
     try std.testing.expectEqual(null, try it.next());
+}
+
+test "Reply: AAAA records, truncation and a wrong record length" {
+    var query: Query = undefined;
+    try query.init(1, "example.com", .aaaa);
+    const addr: [16]u8 = .{ 0x20, 0x01 } ++ @as([13]u8, @splat(0)) ++ .{1};
+    var msg: TestReply = .init(query.datagram(), .{ .truncated = true });
+    msg.add(1, &.{ 10, 0, 0, 1 }); // not what was asked for
+    msg.add(28, &addr);
+    msg.add(28, addr[0..15]);
+
+    const reply = Reply.parse(msg.bytes(), &query).?;
+    try std.testing.expect(reply.truncated);
+    var it = reply.addresses();
+    try std.testing.expectEqualSlices(u8, &addr, (try it.next()).?.data);
+    try std.testing.expectError(error.InvalidMessage, it.next());
 }
 
 test "Reply: only an answer to the query is accepted" {
