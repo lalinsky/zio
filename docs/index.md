@@ -24,7 +24,7 @@ pub const zio_options: zio.Options = .{ .scheduling = .pinned };
 - Single-threaded or multi-threaded coroutine scheduler, with or without work-stealing
 - Fully asynchronous network I/O on all systems. Supports TCP, UDP, Unix sockets, raw IP sockets, etc.
 - Fully asynchronous file I/O on Linux, partially asynchronous (read/write) on Windows. Using blocking syscalls in a thread pool on other systems.
-- Fully asynchronous DNS resolver on Linux, Windows and macOS. Using `getaddrinfo` in a thread pool on other systems.
+- Fully asynchronous DNS resolution on all systems, using the native APIs on Windows and macOS and a built-in resolver elsewhere.
 - Synchronization primitives, including more advanced ones, like channels
 - Fast and safe cancellation support for all operations
 - Full timeout support, both for individual I/O operations and for arbitrary user code, with proper cleanup on either a timeout or an external cancel

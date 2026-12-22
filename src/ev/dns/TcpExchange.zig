@@ -84,7 +84,7 @@ const Step = union(enum) {
 
 /// Starts the exchange. `getOutcome` is valid from `on_done`.
 pub fn start(self: *TcpExchange, loop: *Loop, options: Options) void {
-    if (!dns.resolver_supported) @compileError("the DNS resolver does not support this backend");
+    if (dns.route != .resolver) @compileError("our own DNS resolver is not used on this platform");
     self.options = options;
     self.outcome = null;
     self.transferred = 0;

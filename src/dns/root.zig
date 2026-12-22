@@ -9,11 +9,8 @@ const runtime = @import("../runtime.zig");
 pub const IpAddress = net.IpAddress;
 pub const HostName = net.HostName;
 
-/// Maximum addresses the built-in resolver keeps per address family in one
-/// lookup. Records beyond this are silently dropped; results are never
-/// truncated below this limit by the resolver itself, only by the caller's
-/// buffer. A dual-stack lookup can thus return up to `2 * max_addrs_per_family`
-/// addresses (plus one canonical-name entry when requested).
+/// A lookup returns at most twice this many addresses, plus one canonical-name
+/// entry when requested. If a host has more, the preferred ones are returned.
 pub const max_addrs_per_family = 64;
 
 pub const LookupOptions = struct {
@@ -44,11 +41,6 @@ pub const LookupError = error{
     NoThreadPool,
 };
 
-/// Extended error set used internally by Resolver/NoResolver. Includes
-/// UseSystemResolver, which signals the dispatch wrapper to fall back to the
-/// platform getaddrinfo rather than propagating an error to the caller.
-pub const ResolverError = LookupError || error{UseSystemResolver};
-
 const ev = @import("../ev/root.zig");
 const waitForIo = @import("../common.zig").waitForIo;
 
@@ -65,22 +57,8 @@ pub fn lookup(
             if (addr.getFamily() != required_family) return error.AddressFamilyUnsupported;
         } else |_| {}
     }
-    if (runtime.getCurrentExecutorOrNull()) |exec| {
-        if (exec.runtime.resolver) |*resolver| {
-            if (resolver.lookup(storage, options)) |n| {
-                return n;
-            } else |err| switch (err) {
-                error.UseSystemResolver => {},
-                else => |e| return e,
-            }
-        }
-    }
-    return systemLookup(storage, options);
-}
+    const system = if (runtime.getCurrentExecutorOrNull()) |exec| !exec.runtime.options.dns.custom_resolver else false;
 
-/// Resolves through the platform resolver, as an `ev.NetLookup`. At most
-/// `2 * max_addrs_per_family` addresses are returned.
-fn systemLookup(storage: []LookupResult, options: LookupOptions) LookupError!usize {
     // A requested canonical name goes first, so keep a slot for it.
     const cname_slot: usize = @intFromBool(options.canonical_name_buffer != null and storage.len > 0);
     var addrs: [2 * max_addrs_per_family]ev.NetLookup.Address = undefined;
@@ -95,7 +73,7 @@ fn systemLookup(storage: []LookupResult, options: LookupOptions) LookupError!usi
         } else null,
         .addrs = addrs[0..addr_count],
         .canonical_name_buffer = if (options.canonical_name_buffer) |buf| buf else null,
-        .system = true,
+        .system = system,
     });
     try waitForIo(&op.c);
     const result = try op.getResult();
@@ -113,11 +91,6 @@ fn systemLookup(storage: []LookupResult, options: LookupOptions) LookupError!usi
     }
     return i;
 }
-
-pub const Resolver = if (builtin.os.tag != .windows)
-    @import("resolver/root.zig").Resolver
-else
-    @import("resolver/noop.zig").NoResolver;
 
 test {
     _ = @import("test.zig");

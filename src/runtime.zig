@@ -168,8 +168,11 @@ pub const RuntimeOptions = struct {
 };
 
 pub const DnsOptions = struct {
-    /// Use the built-in native DNS resolver instead of getaddrinfo.
-    custom_resolver: bool = ev.backend == .linux or ev.backend == .io_uring,
+    /// Use zio's own DNS resolver, where there is one: on all POSIX systems
+    /// except Darwin. It only knows the hosts file and DNS. Turn it off to have
+    /// `getaddrinfo` find names from other sources in `nsswitch.conf`. Darwin
+    /// and Windows always use the system's resolver.
+    custom_resolver: bool = true,
 };
 
 const Awaitable = @import("awaitable.zig").Awaitable;
@@ -1782,8 +1785,6 @@ pub const Runtime = struct {
     metrics_stop: std.atomic.Value(u32) = .init(0),
     own_self: bool = false,
 
-    resolver: ?dns.Resolver = null,
-
     /// Runtime-wide work-stealing state; empty unless tasks migrate.
     const Stealing = if (migrates) struct {
         /// Shared global run queue: external submissions, cross-thread wakes,
@@ -1827,9 +1828,7 @@ pub const Runtime = struct {
             .thread_pool = undefined,
             .main_executor = undefined,
             .stack_pool = .init(options.stack_pool),
-            .resolver = if (options.dns.custom_resolver) dns.Resolver.init(allocator) else null,
         };
-        errdefer if (self.resolver) |*r| r.deinit();
 
         // Carve the requested number of stack slots up front (no-op when
         // prewarm is 0 or slab allocation is compiled out). The errdefer
@@ -2065,8 +2064,6 @@ pub const Runtime = struct {
 
         // Clean up stack pool
         self.stack_pool.deinit();
-
-        if (self.resolver) |*r| r.deinit();
 
         if (comptime have_sig_pipe) sig_pipe_guard.release();
 

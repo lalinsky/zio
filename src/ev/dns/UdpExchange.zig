@@ -94,7 +94,7 @@ const Transfer = struct {
 
 /// Starts the exchange. `getOutcome` is valid from `on_done`.
 pub fn start(self: *UdpExchange, loop: *Loop, options: Options) void {
-    if (!dns.resolver_supported) @compileError("the DNS resolver does not support this backend");
+    if (dns.route != .resolver) @compileError("our own DNS resolver is not used on this platform");
     std.debug.assert(options.questions.len <= max_questions);
     self.options = options;
     std.debug.assert(!self.allAnswered());

@@ -27,13 +27,15 @@ test {
     _ = @import("test/net_lookup.zig");
     _ = @import("dns/message.zig");
     _ = @import("dns/names.zig");
-    if (dns.resolver_supported) {
+    if (dns.route == .resolver) {
         _ = @import("dns/UdpExchange.zig");
         _ = @import("dns/TcpExchange.zig");
         _ = @import("dns/config.zig");
         _ = @import("dns/address_order.zig");
+        _ = @import("dns/hosts.zig");
+        _ = @import("dns/resolvconf.zig");
+        _ = @import("test/dns_resolver.zig");
     }
-    if (dns.route == .resolver) _ = @import("test/dns_resolver.zig");
     _ = @import("test/file_read_all.zig");
     _ = @import("test/stream_server.zig");
     _ = @import("test/poll_server.zig");

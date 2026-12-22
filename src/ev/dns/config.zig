@@ -23,8 +23,8 @@ const fs = @import("../../os/fs.zig");
 const log = @import("../../common.zig").log;
 const Duration = @import("../../time.zig").Duration;
 const Timestamp = @import("../../time.zig").Timestamp;
-const Hosts = @import("../../dns/resolver/hosts.zig").Hosts;
-const ResolvConf = @import("../../dns/resolver/resolvconf.zig").ResolvConf;
+const Hosts = @import("hosts.zig").Hosts;
+const ResolvConf = @import("resolvconf.zig").ResolvConf;
 const address_order = @import("address_order.zig");
 const dns = @import("root.zig");
 
@@ -189,7 +189,7 @@ pub const ConfigLoad = struct {
     };
 
     pub fn start(self: *ConfigLoad, loop: *Loop, options: Options) void {
-        if (!dns.resolver_supported) @compileError("the DNS resolver does not support this backend");
+        if (dns.route != .resolver) @compileError("our own DNS resolver is not used on this platform");
         self.options = options;
         self.canceled = false;
         self.running = 2;

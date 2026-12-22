@@ -6,9 +6,11 @@
 //! `NetLookup` never reaches the I/O backend. The loop drives it with other
 //! completion primitives, picking a route for the platform at compile time:
 //!
-//!   - `resolver`: our own resolver, on the loop's sockets. Linux with epoll or
-//!     io_uring. Names it leaves to the system take the `thread_pool` route.
-//!   - `thread_pool`: blocking `getaddrinfo` on the loop's thread pool.
+//!   - `resolver`: our own resolver, on the loop's sockets. All POSIX systems
+//!     except Darwin. Names it leaves to the system go to `getaddrinfo` on the
+//!     loop's thread pool.
+//!   - `thread_pool`: blocking `getaddrinfo` on the loop's thread pool. Darwin
+//!     without the kqueue backend.
 //!   - `darwin`: libinfo's `getaddrinfo_async_start`, whose reply port is
 //!     watched by a `MachPort` child completion. Needs the kqueue backend.
 //!   - `windows`: `GetAddrInfoExW` with a completion routine, which hands the
@@ -34,25 +36,17 @@ const resolver_impl = @import("resolver.zig");
 
 pub const Route = enum { resolver, thread_pool, darwin, windows };
 
+/// Darwin and Windows have asynchronous resolvers of their own. Everything else
+/// uses ours. Its pieces connect UDP sockets, and touch their state without
+/// locks, so every child completion has to finish on the loop it was added to.
+/// With epoll and kqueue that holds for a socket only one loop ever uses, which
+/// theirs are.
 pub const route: Route = if (builtin.os.tag == .windows)
     .windows
-else if (builtin.os.tag.isDarwin() and backend.backend == .kqueue)
-    .darwin
-else switch (backend.backend) {
-    .linux, .epoll, .io_uring => .resolver,
-    else => .thread_pool,
-};
-
-/// Whether the pieces of our own resolver work on the backend. They connect UDP
-/// sockets, and touch their state without locks, so every child completion has
-/// to finish on the loop it was added to. With epoll and kqueue that holds for
-/// a socket only one loop ever uses, which theirs are. IOCP can do neither:
-/// `ConnectEx` is for stream sockets only, and any loop of a group can dequeue
-/// a completion.
-pub const resolver_supported = switch (backend.backend) {
-    .linux, .epoll, .io_uring, .kqueue, .poll => builtin.os.tag != .windows,
-    .iocp => false,
-};
+else if (builtin.os.tag.isDarwin())
+    if (backend.backend == .kqueue) .darwin else .thread_pool
+else
+    .resolver;
 
 /// The longest name a lookup accepts, in bytes. Longer names cannot be
 /// encoded in a DNS message, so they fail with `UnknownHostName`.
@@ -111,7 +105,7 @@ pub const NetLookup = struct {
         family: ?Family = null,
         addrs: []Address,
         canonical_name_buffer: ?[]u8 = null,
-        /// Always use the system's resolver, `getaddrinfo` on Linux. Our own
+        /// Always use the system's resolver, which is `getaddrinfo`. Our own
         /// only knows the hosts file and DNS. Set this for names that come from
         /// other sources in `nsswitch.conf`, such as LDAP or containers.
         system: bool = false,

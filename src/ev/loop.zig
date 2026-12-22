@@ -548,7 +548,7 @@ pub const Loop = struct {
     wall_clock_cap: Duration = .fromSeconds(10),
 
     /// The files our own DNS resolver works from. See `dns/config.zig`.
-    dns_config: if (dns.resolver_supported) dns_config.Config else void = if (dns.resolver_supported) .{} else {},
+    dns_config: if (dns.route == .resolver) dns_config.Config else void = if (dns.route == .resolver) .{} else {},
 
     /// Cross-thread cancel queue (lock-free MPSC)
     cancel_queue: std.atomic.Value(?*Completion) = std.atomic.Value(?*Completion).init(null),
@@ -631,7 +631,7 @@ pub const Loop = struct {
         // An external operation still running, or handed back but not yet
         // done waking the loop, will use the loop and its backend.
         while (self.state.external_pending.load(.acquire) != 0) os.thread.yield();
-        if (dns.resolver_supported) self.dns_config.deinit();
+        if (dns.route == .resolver) self.dns_config.deinit();
         self.backend.deinit();
         _ = self.loop_group.loops.fetchSub(1, .monotonic);
     }

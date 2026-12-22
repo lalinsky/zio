@@ -7,8 +7,8 @@ const time = @import("../../time.zig");
 const message = @import("../dns/message.zig");
 const config = @import("../dns/config.zig");
 const address_order = @import("../dns/address_order.zig");
-const Hosts = @import("../../dns/resolver/hosts.zig").Hosts;
-const ResolvConf = @import("../../dns/resolver/resolvconf.zig").ResolvConf;
+const Hosts = @import("../dns/hosts.zig").Hosts;
+const ResolvConf = @import("../dns/resolvconf.zig").ResolvConf;
 
 const Address = ev.NetLookup.Address;
 const TestReply = message.TestReply;
