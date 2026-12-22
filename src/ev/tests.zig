@@ -46,6 +46,7 @@ test {
     _ = @import("test/wake.zig");
     _ = @import("test/cancel.zig");
     _ = @import("test/reuse.zig");
+    _ = @import("test/readiness.zig");
     _ = @import("test/group.zig");
     _ = @import("test/blocking_sockets.zig");
     _ = @import("test/process_wait.zig");
@@ -491,6 +492,82 @@ test "Pipe: write and read" {
     const read_len = try stream_read.getResult();
     try std.testing.expectEqual(write_data.len, read_len);
     try std.testing.expectEqualStrings(write_data, read_data[0..read_len]);
+}
+
+test "Pipe: poll on a descriptor kqueue refuses fails" {
+    // Other backends report a closed descriptor through the poll result.
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    // A closed descriptor: the registration fails with EBADF. Nothing else
+    // opens a descriptor before the polls run, so the numbers stay free.
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    try fs.close(pipefd[0]);
+    try fs.close(pipefd[1]);
+
+    var read_poll: PipePoll = .init(pipefd[0], .read);
+    loop.add(&read_poll.c);
+    try loop.run();
+    try std.testing.expectError(error.NotOpenForReading, read_poll.getResult());
+
+    var write_poll: PipePoll = .init(pipefd[1], .write);
+    loop.add(&write_poll.c);
+    try loop.run();
+    // NetBSD answers EBADF for a write registration whose read end is closed,
+    // so there EBADF counts as ready.
+    if (builtin.os.tag == .netbsd) {
+        try write_poll.getResult();
+    } else {
+        try std.testing.expectError(error.NotOpenForWriting, write_poll.getResult());
+    }
+}
+
+test "Pipe: poll on a device kqueue cannot watch fails" {
+    if (Backend != @import("backends/kqueue.zig")) return error.SkipZigTest;
+    // XNU refuses EVFILT_READ on /dev/null with EINVAL; /dev/tty is refused too,
+    // but a test has no controlling terminal to rely on.
+    if (!builtin.os.tag.isDarwin()) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const rc = posix.system.open("/dev/null", .{ .ACCMODE = .RDWR, .CLOEXEC = true });
+    try std.testing.expect(rc >= 0);
+    const fd: fs.fd_t = @intCast(rc);
+    defer _ = fs.close(fd) catch {};
+
+    var read_poll: PipePoll = .init(fd, .read);
+    loop.add(&read_poll.c);
+    try loop.run();
+    var write_poll: PipePoll = .init(fd, .write);
+    loop.add(&write_poll.c);
+    try loop.run();
+
+    try std.testing.expectError(error.PollNotSupported, read_poll.getResult());
+    try std.testing.expectError(error.PollNotSupported, write_poll.getResult());
+}
+
+test "Pipe: poll for writability with the read end closed is ready" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+
+    var loop: Loop = undefined;
+    try loop.init(.{});
+    defer loop.deinit();
+
+    const pipefd = try posix.pipe(.{ .nonblocking = true, .cloexec = true });
+    defer _ = fs.close(pipefd[1]) catch {};
+    try fs.close(pipefd[0]);
+
+    // The next write is what reports the broken pipe, also where kqueue refuses
+    // this registration (FreeBSD, NetBSD).
+    var write_poll: PipePoll = .init(pipefd[1], .write);
+    loop.add(&write_poll.c);
+    try loop.run();
+    try write_poll.getResult();
 }
 
 test "Pipe: poll for readability" {
