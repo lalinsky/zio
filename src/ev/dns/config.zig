@@ -36,6 +36,8 @@ pub const Config = struct {
     hosts: Source(Hosts) = .{ .path = "/etc/hosts" },
     resolv_conf: Source(ResolvConf) = .{ .path = "/etc/resolv.conf" },
     next_check: Timestamp = .zero,
+    /// For `options rotate`.
+    rotation: usize = 0,
 
     /// Lookups that are still running keep their snapshots.
     pub fn deinit(self: *Config) void {
@@ -51,6 +53,12 @@ pub const Config = struct {
         if (loaded and now.value < self.next_check.value) return false;
         self.next_check = now.addDuration(check_interval);
         return true;
+    }
+
+    /// Which server a lookup asks first, if they take turns.
+    pub fn nextRotation(self: *Config) usize {
+        defer self.rotation +%= 1;
+        return self.rotation;
     }
 
     /// The current files. The caller must release it.
@@ -115,7 +123,7 @@ fn Source(comptime T: type) type {
         /// not from the file but the fallback.
         stamp: ?Stamp = null,
 
-        fn install(self: *@This(), file: *Parsed(T), stamp: ?Stamp) void {
+        pub fn install(self: *@This(), file: *Parsed(T), stamp: ?Stamp) void {
             if (self.current) |old| old.release();
             self.current = file;
             self.stamp = stamp;
@@ -133,7 +141,7 @@ const Stamp = struct {
     }
 };
 
-fn parse(comptime T: type, allocator: std.mem.Allocator, data: []const u8) !*Parsed(T) {
+pub fn parse(comptime T: type, allocator: std.mem.Allocator, data: []const u8) !*Parsed(T) {
     var reader: std.Io.Reader = .fixed(data);
     return .create(allocator, try T.parse(allocator, &reader));
 }

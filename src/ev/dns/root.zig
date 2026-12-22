@@ -6,6 +6,8 @@
 //! `NetLookup` never reaches the I/O backend. The loop drives it with other
 //! completion primitives, picking a route for the platform at compile time:
 //!
+//!   - `resolver`: our own resolver, on the loop's sockets. Linux with epoll or
+//!     io_uring. Names it leaves to the system take the `thread_pool` route.
 //!   - `thread_pool`: blocking `getaddrinfo` on the loop's thread pool.
 //!   - `darwin`: libinfo's `getaddrinfo_async_start`, whose reply port is
 //!     watched by a `MachPort` child completion. Needs the kqueue backend.
@@ -28,15 +30,18 @@ const root = @This();
 const posix_impl = @import("posix.zig");
 const darwin_impl = @import("darwin.zig");
 const windows_impl = @import("windows.zig");
+const resolver_impl = @import("resolver.zig");
 
-pub const Route = enum { thread_pool, darwin, windows };
+pub const Route = enum { resolver, thread_pool, darwin, windows };
 
 pub const route: Route = if (builtin.os.tag == .windows)
     .windows
 else if (builtin.os.tag.isDarwin() and backend.backend == .kqueue)
     .darwin
-else
-    .thread_pool;
+else switch (backend.backend) {
+    .linux, .epoll, .io_uring => .resolver,
+    else => .thread_pool,
+};
 
 /// Whether the pieces of our own resolver work on the backend. They connect UDP
 /// sockets, and touch their state without locks, so every child completion has
@@ -58,7 +63,7 @@ pub const NetLookup = struct {
 
     c: Completion,
     result_private_do_not_touch: Result = undefined,
-    internal: Internal = .{},
+    internal: Internal = if (route == .resolver) .{ .system = .{} } else .{},
 
     name: []const u8,
     port: u16,
@@ -69,6 +74,7 @@ pub const NetLookup = struct {
     /// Receives the canonical name when non-null. A canonical name that does
     /// not fit is dropped.
     canonical_name_buffer: ?[]u8,
+    system: bool,
 
     pub const Family = enum { ipv4, ipv6 };
 
@@ -105,9 +111,15 @@ pub const NetLookup = struct {
         family: ?Family = null,
         addrs: []Address,
         canonical_name_buffer: ?[]u8 = null,
+        /// Always use the system's resolver, where we would use our own.
+        system: bool = false,
     };
 
     const Internal = switch (route) {
+        .resolver => union(enum) {
+            system: posix_impl.Internal,
+            own: resolver_impl.Internal,
+        },
         .thread_pool => posix_impl.Internal,
         .darwin => darwin_impl.Internal,
         .windows => windows_impl.Internal,
@@ -121,6 +133,7 @@ pub const NetLookup = struct {
             .family = options.family,
             .addrs = options.addrs,
             .canonical_name_buffer = options.canonical_name_buffer,
+            .system = options.system,
         };
     }
 
@@ -132,7 +145,15 @@ pub const NetLookup = struct {
 /// Starts the lookup. Called by `Loop.add` on the loop's thread.
 pub fn start(loop: *Loop, op: *NetLookup) void {
     switch (route) {
-        .thread_pool => posix_impl.start(loop, op),
+        .resolver => {
+            if (op.system or resolver_impl.needsSystem(op.name)) {
+                op.internal = .{ .system = .{} };
+                return posix_impl.start(loop, op, &op.internal.system);
+            }
+            op.internal = .{ .own = undefined };
+            resolver_impl.start(loop, op, &op.internal.own);
+        },
+        .thread_pool => posix_impl.start(loop, op, &op.internal),
         .darwin => darwin_impl.start(loop, op),
         .windows => windows_impl.start(loop, op),
     }
@@ -143,7 +164,11 @@ pub fn start(loop: *Loop, op: *NetLookup) void {
 /// finished first.
 pub fn cancel(loop: *Loop, op: *NetLookup) void {
     switch (route) {
-        .thread_pool => posix_impl.cancel(loop, op),
+        .resolver => switch (op.internal) {
+            .system => |*internal| posix_impl.cancel(loop, internal),
+            .own => |*internal| resolver_impl.cancel(loop, internal),
+        },
+        .thread_pool => posix_impl.cancel(loop, &op.internal),
         .darwin => darwin_impl.cancel(loop, op),
         .windows => windows_impl.cancel(loop, op),
     }

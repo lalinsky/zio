@@ -1,0 +1,380 @@
+// SPDX-FileCopyrightText: 2025 Lukáš Lalinský
+// SPDX-License-Identifier: MIT
+
+//! Our own resolver: runs a `NetLookup` with the loop's sockets and timers.
+//!
+//! This decides what to do next and leaves the work to `ConfigLoad`,
+//! `UdpExchange` and `TcpExchange`, one of which runs at any time:
+//!
+//!     start ──► ConfigLoad, if due ──► hosts file, localhost
+//!                                           │
+//!       ┌─────────────── next name ◄────────┤
+//!       ▼                    ▲              ▼
+//!     UdpExchange ──► TcpExchange, if ──► conclude ──► finish
+//!       ▲             truncated             │
+//!       └────────────── next server ◄───────┘
+//!
+//! There is no state of its own to cancel. The piece that runs is canceled,
+//! and reports that when it is done.
+
+const std = @import("std");
+const Loop = @import("../loop.zig").Loop;
+const net = @import("../../os/net.zig");
+const posix = @import("../../os/posix.zig");
+const file = @import("../file.zig");
+const zio_net = @import("../../net.zig");
+const message = @import("message.zig");
+const config = @import("config.zig");
+const NameIterator = @import("names.zig").NameIterator;
+const max_text_len = @import("names.zig").max_len;
+const UdpExchange = @import("UdpExchange.zig");
+const TcpExchange = @import("TcpExchange.zig");
+const dns = @import("root.zig");
+const NetLookup = dns.NetLookup;
+const Address = NetLookup.Address;
+
+pub const Internal = struct {
+    op: *NetLookup,
+    snapshot: ?config.Snapshot,
+
+    names: NameIterator,
+    name_buf: [max_text_len]u8,
+    /// Reported when no name has addresses.
+    err: NetLookup.Error,
+
+    /// What is asked about the current name. A question is settled once it has
+    /// a reply that is not truncated.
+    questions: [UdpExchange.max_questions]UdpExchange.Question,
+    /// Memory of replies received over TCP.
+    tcp_replies: [UdpExchange.max_questions]?[]const u8,
+    question_count: usize,
+
+    /// Servers asked about the current name so far, counting repeats.
+    tries: usize,
+    /// Which server is asked first.
+    first_server: usize,
+
+    stage: Stage,
+
+    const Stage = union(enum) {
+        load: config.ConfigLoad,
+        udp: UdpExchange,
+        tcp: struct { exchange: TcpExchange, question: usize },
+    };
+
+    fn activeQuestions(self: *Internal) []UdpExchange.Question {
+        return self.questions[0..self.question_count];
+    }
+};
+
+/// Whether the name is one that only the system's resolver can deal with:
+/// multicast DNS names, and addresses with a zone.
+pub fn needsSystem(name: []const u8) bool {
+    const bare = if (std.mem.endsWith(u8, name, ".")) name[0 .. name.len - 1] else name;
+    return std.ascii.endsWithIgnoreCase(bare, ".local") or std.mem.findScalar(u8, name, '%') != null;
+}
+
+pub fn start(loop: *Loop, op: *NetLookup, self: *Internal) void {
+    self.op = op;
+    self.snapshot = null;
+    self.question_count = 0;
+    self.tcp_replies = @splat(null);
+    self.err = error.UnknownHostName;
+
+    if (op.name.len == 0 or op.name.len > dns.max_name_len or std.mem.findScalar(u8, op.name, 0) != null) {
+        return finish(loop, self, error.UnknownHostName);
+    }
+    if (zio_net.IpAddress.parseIp(op.name, op.port)) |addr| {
+        return finish(loop, self, literal(op, addr));
+    } else |_| {}
+
+    const files = &loop.dns_config;
+    if (!files.claimCheck(loop.now())) return lookupHosts(loop, self);
+
+    if (loop.thread_pool == null and !file.readsNatively(loop)) return finish(loop, self, error.NoThreadPool);
+    self.stage = .{ .load = undefined };
+    self.stage.load.start(loop, .{ .userdata = self, .on_done = onLoaded, .config = files });
+}
+
+pub fn cancel(loop: *Loop, self: *Internal) void {
+    switch (self.stage) {
+        .load => |*load| load.cancel(loop),
+        .udp => |*udp| udp.cancel(loop),
+        .tcp => |*tcp| tcp.exchange.cancel(loop),
+    }
+}
+
+/// Completes the lookup. The operation may be gone when this returns.
+fn finish(loop: *Loop, self: *Internal, result: NetLookup.Error!NetLookup.Result) void {
+    const op = self.op;
+    dropReplies(loop, self);
+    if (self.snapshot) |snapshot| snapshot.release();
+    if (result) |r| op.c.setResult(.net_lookup, r) else |err| op.c.setError(err);
+    loop.state.markCompleted(&op.c);
+}
+
+/// Collects addresses into the caller's buffer.
+const Answer = struct {
+    op: *NetLookup,
+    count: usize = 0,
+
+    /// Returns false once the buffer is full.
+    fn add(self: *Answer, addr: zio_net.IpAddress) bool {
+        const out: *const Address = @ptrCast(&addr);
+        return dns.appendAddress(self.op, &self.count, &out.any, dns.addressLen(out));
+    }
+
+    fn result(self: Answer, canonical_name: []const u8) NetLookup.Result {
+        return .{ .count = self.count, .canonical_name = dns.storeCanonicalName(self.op, canonical_name) };
+    }
+};
+
+fn wantsFamily(op: *const NetLookup, family: zio_net.IpAddress.Family) bool {
+    const wanted = op.family orelse return true;
+    return switch (family) {
+        .ipv4 => wanted == .ipv4,
+        .ipv6 => wanted == .ipv6,
+    };
+}
+
+fn literal(op: *NetLookup, addr: zio_net.IpAddress) NetLookup.Error!NetLookup.Result {
+    if (!wantsFamily(op, addr.getFamily())) return error.AddressFamilyUnsupported;
+    var answer: Answer = .{ .op = op };
+    _ = answer.add(addr);
+    return answer.result(op.name);
+}
+
+fn onLoaded(loop: *Loop, load: *config.ConfigLoad) void {
+    const self: *Internal = @ptrCast(@alignCast(load.options.userdata.?));
+    switch (load.getOutcome()) {
+        .ready => lookupHosts(loop, self),
+        .failed => finish(loop, self, error.SystemResources),
+        .canceled => finish(loop, self, error.Canceled),
+    }
+}
+
+fn lookupHosts(loop: *Loop, self: *Internal) void {
+    const op = self.op;
+    const snapshot = loop.dns_config.snapshot();
+    self.snapshot = snapshot;
+
+    if (snapshot.hosts.value.lookupByName(op.name)) |entry| {
+        var answer: Answer = .{ .op = op };
+        // An entry answers the lookup even when nothing fits the buffer.
+        var found = false;
+        for (entry.addrs) |entry_addr| {
+            if (!wantsFamily(op, entry_addr.getFamily())) continue;
+            found = true;
+            var addr = entry_addr;
+            addr.setPort(op.port);
+            if (!answer.add(addr)) break;
+        }
+        if (found) return finish(loop, self, answer.result(entry.canonical_name orelse op.name));
+    }
+
+    if (isLocalhost(op.name)) {
+        var answer: Answer = .{ .op = op };
+        const loopback6 = @as([15]u8, @splat(0)) ++ .{1};
+        if (wantsFamily(op, .ipv6)) _ = answer.add(.initIp6(loopback6, op.port, 0, 0));
+        if (wantsFamily(op, .ipv4)) _ = answer.add(.initIp4(.{ 127, 0, 0, 1 }, op.port));
+        return finish(loop, self, answer.result("localhost"));
+    }
+
+    const conf = &snapshot.resolv_conf.value;
+    self.names = .init(op.name, conf.search, conf.ndots);
+    self.first_server = if (conf.rotate) loop.dns_config.nextRotation() else 0;
+    askNextName(loop, self);
+}
+
+/// Whether the name is `localhost` or below it (RFC 6761).
+fn isLocalhost(name: []const u8) bool {
+    const bare = if (std.mem.endsWith(u8, name, ".")) name[0 .. name.len - 1] else name;
+    return std.ascii.eqlIgnoreCase(bare, "localhost") or std.ascii.endsWithIgnoreCase(bare, ".localhost");
+}
+
+fn askNextName(loop: *Loop, self: *Internal) void {
+    dropReplies(loop, self);
+    while (self.names.next(&self.name_buf)) |name| {
+        prepareQuestions(self, name) catch |err| switch (err) {
+            error.InvalidName => continue,
+            error.Unexpected => |e| return finish(loop, self, e),
+        };
+        self.tries = 0;
+        return askServer(loop, self);
+    }
+    finish(loop, self, self.err);
+}
+
+fn prepareQuestions(self: *Internal, name: []const u8) error{ InvalidName, Unexpected }!void {
+    var ids: [2]u16 = undefined;
+    posix.getrandom(std.mem.asBytes(&ids)) catch return error.Unexpected;
+    if (ids[0] == ids[1]) ids[1] +%= 1;
+
+    self.question_count = 0;
+    for ([_]message.QType{ .aaaa, .a }, ids) |qtype, id| {
+        if (!wantsFamily(self.op, if (qtype == .a) .ipv4 else .ipv6)) continue;
+        const question = &self.questions[self.question_count];
+        question.reply = null;
+        try question.query.init(id, name, qtype);
+        self.question_count += 1;
+    }
+}
+
+fn dropReplies(loop: *Loop, self: *Internal) void {
+    for (&self.tcp_replies) |*slot| {
+        if (slot.*) |data| loop.allocator.free(data);
+        slot.* = null;
+    }
+}
+
+/// The server for the current try.
+fn currentServer(self: *Internal) *const Address {
+    const servers = self.snapshot.?.resolv_conf.value.servers;
+    return @ptrCast(&servers[(self.first_server + self.tries) % servers.len]);
+}
+
+/// Asks the current server what is not settled yet, or gives up on the name
+/// after the last one.
+fn askServer(loop: *Loop, self: *Internal) void {
+    const conf = &self.snapshot.?.resolv_conf.value;
+    if (self.tries == conf.servers.len * conf.attempts) return conclude(loop, self);
+    self.stage = .{ .udp = undefined };
+    self.stage.udp.start(loop, .{
+        .server = currentServer(self),
+        .questions = self.activeQuestions(),
+        .timeout = conf.timeout,
+        .userdata = self,
+        .on_done = onUdpDone,
+    });
+}
+
+fn onUdpDone(loop: *Loop, exchange: *UdpExchange) void {
+    const self: *Internal = @ptrCast(@alignCast(exchange.options.userdata.?));
+    if (exchange.getOutcome() == .canceled) return finish(loop, self, error.Canceled);
+    for (self.activeQuestions()) |*question| {
+        if (question.reply == null) self.err = error.TemporaryNameServerFailure else checkReply(self, question);
+    }
+    proceed(loop, self);
+}
+
+fn onTcpDone(loop: *Loop, exchange: *TcpExchange) void {
+    const self: *Internal = @ptrCast(@alignCast(exchange.options.userdata.?));
+    const index = self.stage.tcp.question;
+    const question = &self.questions[index];
+    // On a failure the truncated reply is no use either, so the next server is
+    // asked from the beginning.
+    question.reply = null;
+    switch (exchange.getOutcome()) {
+        .canceled => return finish(loop, self, error.Canceled),
+        .answered => {
+            self.tcp_replies[index] = exchange.reply.msg;
+            question.reply = exchange.reply;
+            checkReply(self, question);
+            if (question.reply == null) dropReply(loop, self, index);
+        },
+        .timeout, .failed => self.err = error.TemporaryNameServerFailure,
+    }
+    proceed(loop, self);
+}
+
+fn dropReply(loop: *Loop, self: *Internal, index: usize) void {
+    loop.allocator.free(self.tcp_replies[index].?);
+    self.tcp_replies[index] = null;
+}
+
+/// Removes a reply that does not settle its question.
+fn checkReply(self: *Internal, question: *UdpExchange.Question) void {
+    const reply = &question.reply.?;
+    switch (reply.rcode) {
+        .no_error => {
+            if (reply.truncated or isWellFormed(reply)) return;
+            self.err = error.NameServerFailure;
+        },
+        .nx_domain => return,
+        .serv_fail => self.err = error.TemporaryNameServerFailure,
+        else => self.err = error.NameServerFailure,
+    }
+    question.reply = null;
+}
+
+fn isWellFormed(reply: *const message.Reply) bool {
+    var it = reply.addresses();
+    while (it.next() catch return false) |_| {}
+    return true;
+}
+
+fn proceed(loop: *Loop, self: *Internal) void {
+    var settled = true;
+    for (self.activeQuestions(), 0..) |*question, i| {
+        const reply = &(question.reply orelse {
+            settled = false;
+            continue;
+        });
+        if (!reply.truncated or reply.rcode == .nx_domain) continue;
+
+        self.stage = .{ .tcp = .{ .exchange = undefined, .question = i } };
+        return self.stage.tcp.exchange.start(loop, .{
+            .server = currentServer(self),
+            .query = &question.query,
+            .timeout = self.snapshot.?.resolv_conf.value.timeout,
+            .userdata = self,
+            .on_done = onTcpDone,
+        });
+    }
+    if (settled) return conclude(loop, self);
+    self.tries += 1;
+    askServer(loop, self);
+}
+
+/// Ends the lookup if the current name has addresses, even if one family has
+/// no reply. Otherwise goes on with the next name.
+fn conclude(loop: *Loop, self: *Internal) void {
+    var replies: [UdpExchange.max_questions]message.AddressIterator = undefined;
+    var count: usize = 0;
+    for (self.activeQuestions()) |*question| {
+        if (question.reply) |*reply| {
+            if (reply.rcode != .no_error) continue;
+            replies[count] = reply.addresses();
+            count += 1;
+        }
+    }
+
+    var answer: Answer = .{ .op = self.op };
+    var name_buf: [max_text_len]u8 = undefined;
+    var canonical_name: ?[]const u8 = null;
+    // Alternates between the families, IPv6 first (RFC 6724), so that both are
+    // there even if not everything fits.
+    var turn: usize = 0;
+    while (nextRecord(replies[0..count], &turn)) |found| {
+        if (canonical_name == null) canonical_name = canonicalName(self, found, &name_buf);
+        const data = found.record.data;
+        const addr: zio_net.IpAddress = switch (found.qtype) {
+            .a => .initIp4(data[0..4].*, self.op.port),
+            .aaaa => .initIp6(data[0..16].*, self.op.port, 0, 0),
+        };
+        if (!answer.add(addr)) break;
+    }
+    if (canonical_name) |name| return finish(loop, self, answer.result(name));
+    askNextName(loop, self);
+}
+
+const Found = struct { msg: []const u8, qtype: message.QType, record: message.AddressIterator.Record };
+
+fn nextRecord(replies: []message.AddressIterator, turn: *usize) ?Found {
+    for (0..replies.len) |_| {
+        const it = &replies[turn.* % replies.len];
+        turn.* += 1;
+        // Only replies that `isWellFormed` get here.
+        const record = (it.next() catch unreachable) orelse continue;
+        return .{ .msg = it.msg, .qtype = it.qtype, .record = record };
+    }
+    return null;
+}
+
+/// The name that owns the address, unless the server sent something that is
+/// not a host name.
+fn canonicalName(self: *Internal, found: Found, buf: *[max_text_len]u8) []const u8 {
+    const name = message.decodeName(found.msg, found.record.name_pos, buf) catch return self.op.name;
+    zio_net.HostName.validate(name) catch return self.op.name;
+    return name;
+}

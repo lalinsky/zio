@@ -32,6 +32,7 @@ test {
         _ = @import("dns/TcpExchange.zig");
         _ = @import("dns/config.zig");
     }
+    if (dns.route == .resolver) _ = @import("test/dns_resolver.zig");
     _ = @import("test/file_read_all.zig");
     _ = @import("test/stream_server.zig");
     _ = @import("test/poll_server.zig");

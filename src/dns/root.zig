@@ -95,6 +95,7 @@ fn systemLookup(storage: []LookupResult, options: LookupOptions) LookupError!usi
         } else null,
         .addrs = addrs[0..addr_count],
         .canonical_name_buffer = if (options.canonical_name_buffer) |buf| buf else null,
+        .system = true,
     });
     try waitForIo(&op.c);
     const result = try op.getResult();
