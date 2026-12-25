@@ -27,7 +27,9 @@ noinline fn setCurrentContext(current: ?*Context) void {
 }
 
 const arm_has_vfp = switch (builtin.cpu.arch) {
-    .arm, .thumb => std.Target.arm.featureSetHas(builtin.cpu.features, .vfp2sp),
+    .arm => std.Target.arm.featureSetHas(builtin.cpu.features, .vfp2sp),
+    .thumb => std.Target.arm.featureSetHas(builtin.cpu.features, .vfp2sp) and
+        std.Target.arm.featureSetHas(builtin.cpu.features, .thumb2),
     else => false,
 };
 
