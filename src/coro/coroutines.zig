@@ -26,6 +26,17 @@ noinline fn setCurrentContext(current: ?*Context) void {
     current_context_DO_NOT_ACCESS_DIRECTLY = current;
 }
 
+const arm_has_vfp = switch (builtin.cpu.arch) {
+    .arm => std.Target.arm.featureSetHas(builtin.cpu.features, .vfp2sp),
+    .thumb => std.Target.arm.featureSetHas(builtin.cpu.features, .vfp2sp) and
+        std.Target.arm.featureSetHas(builtin.cpu.features, .thumb2),
+    else => false,
+};
+
+fn readFpscr() u32 {
+    return asm volatile ("vmrs %[value], fpscr" : [value] "=r" (-> u32));
+}
+
 pub const Context = switch (builtin.cpu.arch) {
     .x86_64 => extern struct {
         rsp: u64,
@@ -53,6 +64,7 @@ pub const Context = switch (builtin.cpu.arch) {
         fp: u32,  // r11 (frame pointer, r7 in Thumb)
         lr: u32,  // r14 (link register) only saved because of https://github.com/llvm/llvm-project/pull/179740 (can't be worked around in zig)
         pc: u32,  // r15 (program counter)
+        fpscr: u32,  // floating-point status/control register
         stack_info: StackInfo,
         tsan_fiber: tsan.Fiber = tsan.none,
 
@@ -139,6 +151,7 @@ pub fn setupContext(ctx: *Context, stack_ptr: usize, entry_point: *const EntryPo
             ctx.fp = 0;
             ctx.lr = @returnAddress();
             ctx.pc = @intCast(@intFromPtr(entry_point));
+            ctx.fpscr = if (arm_has_vfp) readFpscr() else 0;
         },
         .riscv64 => {
             ctx.sp = stack_ptr;
@@ -526,6 +539,15 @@ pub inline fn switchContext(
             \\ str lr, [r0, #8]
             \\ str r2, [r0, #12]
             \\
+            ++ (if (arm_has_vfp)
+                // FPSCR is reserved by LLVM, so preserve it explicitly.
+                \\ vmrs r3, fpscr
+                \\ str r3, [r0, #16]
+                \\ ldr r3, [r1, #16]
+                \\ vmsr fpscr, r3
+                \\
+            else "")
+            ++
             \\ ldr sp, [r1, #0]
             \\ ldr r11, [r1, #4]
             \\ ldr lr, [r1, #8]
@@ -583,7 +605,6 @@ pub inline fn switchContext(
               .d29 = true,
               .d30 = true,
               .d31 = true,
-              .fpscr = true,
               .cpsr = true,
               .memory = true,
             }),
@@ -600,6 +621,15 @@ pub inline fn switchContext(
             \\ str r3, [r0, #8]
             \\ str r2, [r0, #12]
             \\
+            ++ (if (arm_has_vfp)
+                // FPSCR is reserved by LLVM, so preserve it explicitly.
+                \\ vmrs r3, fpscr
+                \\ str r3, [r0, #16]
+                \\ ldr r3, [r1, #16]
+                \\ vmsr fpscr, r3
+                \\
+            else "")
+            ++
             \\ ldr r3, [r1, #0]
             \\ mov sp, r3
             \\ ldr r7, [r1, #4]
@@ -660,7 +690,6 @@ pub inline fn switchContext(
               .d29 = true,
               .d30 = true,
               .d31 = true,
-              .fpscr = true,
               .cpsr = true,
               .memory = true,
             }),
@@ -1883,4 +1912,42 @@ test "Coroutine: stack trace" {
         std.debug.dumpStackTrace(&test_data.trace);
         return err;
     };
+}
+
+test "Coroutine: preserve ARM FPSCR across switches" {
+    if (!arm_has_vfp) return error.SkipZigTest;
+    const Fp = struct {
+        const rounding_mask: u32 = 0x00c00000;
+        const round_up: u32 = 0x00400000;
+
+        fn write(value: u32) void {
+            asm volatile ("vmsr fpscr, %[value]" :: [value] "r" (value));
+        }
+
+        fn worker(c: *Coroutine) !void {
+            try std.testing.expectEqual(@as(u32, 0), readFpscr() & rounding_mask);
+            write((readFpscr() & ~rounding_mask) | round_up);
+            c.yield();
+            try std.testing.expectEqual(round_up, readFpscr() & rounding_mask);
+        }
+    };
+    const saved = readFpscr();
+    defer Fp.write(saved);
+    Fp.write(saved & ~Fp.rounding_mask);
+
+    var parent: Context = undefined;
+    var coro: Coroutine = .{ .parent_context_ptr = &parent, .context = undefined };
+    try stackAlloc(&coro.context.stack_info, 64 * 1024, 64 * 1024);
+    defer stackFree(coro.context.stack_info);
+    const C = Closure(Fp.worker);
+    var closure = C.init(.{});
+    coro.setup(&C.start, &closure);
+    defer coro.deinit();
+
+    coro.step();
+    try std.testing.expectEqual(@as(u32, 0), readFpscr() & Fp.rounding_mask);
+    coro.step();
+    try closure.result;
+    try std.testing.expect(closure.finished);
+    try std.testing.expectEqual(@as(u32, 0), readFpscr() & Fp.rounding_mask);
 }
