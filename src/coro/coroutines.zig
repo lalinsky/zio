@@ -583,7 +583,10 @@ pub inline fn switchContext(
               .d29 = true,
               .d30 = true,
               .d31 = true,
-              .fpscr = true,
+              // FPSCR is deliberately not listed: LLVM reserves it, so the clobber
+              // only produces a "reserved registers" warning. As on the other
+              // architectures, FP control state (e.g. the rounding mode) is not
+              // switched; it belongs to the thread, not to the coroutine.
               .cpsr = true,
               .memory = true,
             }),
@@ -660,7 +663,7 @@ pub inline fn switchContext(
               .d29 = true,
               .d30 = true,
               .d31 = true,
-              .fpscr = true,
+              // FPSCR is deliberately not listed, see .arm above.
               .cpsr = true,
               .memory = true,
             }),
